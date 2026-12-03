@@ -13,6 +13,7 @@
 
 注意：程序关闭或点「停止并还原」后映射停止，服务器上的代理配置需一并还原。
 """
+import json
 import queue
 import shlex
 import socket
@@ -751,9 +752,15 @@ class App(tk.Tk):
             actions, text="停止并还原", command=self.stop_and_restore, state="disabled"
         )
         self.btn_stop.pack(side="left")
+        ttk.Button(actions, text="导出配置", command=self.export_config).pack(
+            side="right"
+        )
+        ttk.Button(actions, text="导入配置", command=self.import_config).pack(
+            side="right", padx=8
+        )
 
         self.var_status = tk.StringVar(value="就绪")
-        ttk.Label(self, textvariable=self.var_status, foreground="#555").pack(
+        ttk.Label(self, textvariable=self.var_status, foreground="red").pack(
             anchor="w", padx=10
         )
 
@@ -789,6 +796,65 @@ class App(tk.Tk):
         self.on_mode_change()
         self.refresh_buttons()
         self.render_log()
+
+    # ---------- 配置导入 / 导出 ----------
+
+    def export_config(self):
+        """把当前服务器的完整配置导出为 JSON。"""
+        self.save_session()
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title=f"导出 {self.rt.name} 的配置",
+            defaultextension=".json",
+            initialfile=f"{self.rt.name}.json",
+            filetypes=[("配置文件", "*.json"), ("所有文件", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as fp:
+                json.dump(self.rt.data, fp, ensure_ascii=False, indent=2)
+        except OSError as exc:
+            messagebox.showerror(APP_TITLE, f"导出失败：{exc}")
+            return
+        self.log(f"[配置] 已导出到 {path}（含密码，请妥善保管）\n")
+        messagebox.showinfo(APP_TITLE, "配置已导出。")
+
+    def import_config(self):
+        """把导出的 JSON 读回当前服务器。"""
+        if self.rt.busy:
+            messagebox.showwarning(APP_TITLE, "当前操作尚未结束，请稍后再导入配置")
+            return
+        if self.rt.remote_configured or self.rt.forwarder or self.rt.tunnel_client:
+            messagebox.showwarning(
+                APP_TITLE, f"{self.rt.name} 正在运行，请先「停止并还原」再导入配置"
+            )
+            return
+        path = filedialog.askopenfilename(
+            parent=self,
+            title=f"导入 {self.rt.name} 的配置",
+            filetypes=[("配置文件", "*.json"), ("所有文件", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(APP_TITLE, f"读取配置失败：{exc}")
+            return
+        if not isinstance(data, dict):
+            messagebox.showerror(APP_TITLE, "配置文件格式不正确")
+            return
+        unknown = [key for key in data if key not in self.rt.data]
+        for key in self.rt.data:
+            if key in data:
+                self.rt.data[key] = str(data[key])
+        self.load_session()
+        self.log(f"[配置] 已从 {path} 导入\n")
+        if unknown:
+            self.log(f"[配置] 已忽略未知字段：{', '.join(unknown)}\n")
+        messagebox.showinfo(APP_TITLE, f"配置已导入到 {self.rt.name}。")
 
     def rebuild_tabs(self):
         self.tabs.set_tabs(
