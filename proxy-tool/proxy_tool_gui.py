@@ -168,11 +168,15 @@ def detect_local_ip(server_ip):
 # ---------------- 本机 TCP 转发 ----------------
 
 class Forwarder:
-    def __init__(self, listen_ip, listen_port, target_host, target_port, log):
+    def __init__(
+        self, listen_ip, listen_port, target_host, target_port, log, verbose_log=None
+    ):
         self.listen_ip = listen_ip
         self.listen_port = listen_port
         self.target = (target_host, target_port)
         self.log = log
+        # 每个连接的接入/断开只在「详细日志」打开时输出
+        self.verbose_log = verbose_log or log
         self.sock = None
         self.stopping = threading.Event()
         self.lock = threading.Lock()
@@ -222,7 +226,7 @@ class Forwarder:
             return
         with self.lock:
             self.conns.update({client, upstream})
-        self.log(f"[映射] {addr[0]} 接入\n")
+        self.verbose_log(f"[映射] {addr[0]} 接入\n")
         # 双向各用一个线程搬运，任一端关闭即结束
         t1 = threading.Thread(target=self._pump, args=(client, upstream), daemon=True)
         t2 = threading.Thread(target=self._pump, args=(upstream, client), daemon=True)
@@ -237,7 +241,7 @@ class Forwarder:
                 pass
             with self.lock:
                 self.conns.discard(sock)
-        self.log(f"[映射] {addr[0]} 断开\n")
+        self.verbose_log(f"[映射] {addr[0]} 断开\n")
 
     @staticmethod
     def _pump(src, dst):
@@ -768,10 +772,16 @@ class App(tk.Tk):
         ):
             btn.pack(fill="x", padx=8, pady=4)
 
+        status_row = ttk.Frame(left)
+        status_row.pack(fill="x")
         self.var_status = tk.StringVar(value="就绪")
-        ttk.Label(left, textvariable=self.var_status, foreground="red").pack(
-            anchor="w", padx=2
+        ttk.Label(status_row, textvariable=self.var_status, foreground="red").pack(
+            side="left", padx=2
         )
+        self.var_verbose = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            status_row, text="详细日志", variable=self.var_verbose
+        ).pack(side="right")
 
         self.log_text = tk.Text(left, height=17, wrap="word", state="disabled")
         self.log_text.pack(fill="both", expand=True, pady=(4, 0))
@@ -976,9 +986,14 @@ class App(tk.Tk):
 
     # ---------- 事件 ----------
 
-    def log(self, text, session=None):
-        """写入日志：默认归当前服务器，各服务器各留一份。"""
+    def log(self, text, session=None, verbose=False):
+        """写入日志：默认归当前服务器，各服务器各留一份。
+
+        verbose=True 的连接接入/断开记录，仅在勾选「详细日志」时输出。
+        """
         session = self.rt if session is None else session
+        if verbose and not self.var_verbose.get():
+            return
         session.logs.append(text)
         if session is self.rt:
             self._append_log(text)
@@ -1010,7 +1025,9 @@ class App(tk.Tk):
                 break
             if kind == "log":
                 if isinstance(payload, tuple):
-                    self.log(payload[1], payload[0])
+                    session, text = payload[0], payload[1]
+                    verbose = len(payload) > 2 and bool(payload[2])
+                    self.log(text, session, verbose)
                 else:
                     self.log(payload)
             elif kind == "done":
@@ -1257,6 +1274,7 @@ class App(tk.Tk):
                     cfg["proxy_host"],
                     cfg["proxy_port"],
                     lambda t: self.post("log", (rt, t)),
+                    lambda t: self.post("log", (rt, t, True)),
                 )
                 rt.forwarder.start()
                 cfg["listen_ip"] = rt.forwarder.listen_ip
@@ -1330,13 +1348,14 @@ class App(tk.Tk):
 
     def _relay(self, chan, target, origin, session):
         log = lambda t: self.post("log", (session, t))  # noqa: E731
+        vlog = lambda t: self.post("log", (session, t, True))  # noqa: E731
         try:
             upstream = socket.create_connection(target, timeout=10)
         except OSError as exc:
             log(f"[隧道] 连接上游 {target[0]}:{target[1]} 失败：{exc}\n")
             chan.close()
             return
-        log(f"[隧道] {origin[0]} 接入 -> {target[0]}:{target[1]}\n")
+        vlog(f"[隧道] {origin[0]} 接入 -> {target[0]}:{target[1]}\n")
         t1 = threading.Thread(
             target=self._chan_to_sock, args=(chan, upstream), daemon=True
         )
@@ -1347,8 +1366,7 @@ class App(tk.Tk):
         t2.start()
         t1.join()
         t2.join()
-        log(f"[隧道] {origin[0]} 断开\n")
-
+        vlog(f"[隧道] {origin[0]} 断开\n")
     @staticmethod
     def _chan_to_sock(chan, sock):
         try:
