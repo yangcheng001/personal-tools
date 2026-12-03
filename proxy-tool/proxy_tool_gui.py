@@ -388,16 +388,48 @@ def run_remote_bash(client, snippet, timeout=30, args=""):
     return stdout.channel.recv_exit_status(), out, err
 
 
-def run_remote_sudo_bash(client, snippet, timeout=90, args=""):
-    """同 run_remote_bash，但以 root 执行（调用前需先通过 sudo -v 校验）。"""
+def run_remote_sudo_bash(client, snippet, password, timeout=90, args=""):
+    """把脚本写到远端临时文件，再以 sudo 执行。
+
+    密码通过 stdin 传给 sudo -S，不依赖 sudo -v 的时间戳缓存（部分系统按会话/
+    进程记录，换会话就失效）；执行前用 sudo -l 预检该命令是否被策略放行，
+    未放行时返回 126，调用方据此提示手工配置方式。
+    """
     import base64
+    import time
 
     data = base64.b64encode(snippet.encode("utf-8")).decode("ascii")
-    cmd = f"echo {data} | base64 -d | sudo -n -p '' bash {args}".rstrip()
-    _, stdout, stderr = client.exec_command(cmd, timeout=timeout)
+    path = f"/tmp/sp-fix-{int(time.time() * 1000)}.sh"
+    _, stdout, stderr = client.exec_command(f"echo {data} | base64 -d > {path}", timeout=30)
     out = stdout.read().decode("utf-8", "replace")
     err = stderr.read().decode("utf-8", "replace")
-    return stdout.channel.recv_exit_status(), out, err
+    if stdout.channel.recv_exit_status() != 0:
+        return 126, out, f"写入临时脚本失败：{err.strip()}"
+    try:
+        # 预检：密码正确且 sudoers 允许这条命令才继续（企业机器常只放行特定命令）
+        check = f"sudo -S -p '' -l bash {path} {args}".rstrip()
+        stdin, stdout, stderr = client.exec_command(check, timeout=30)
+        stdin.write(password + "\n")
+        stdin.flush()
+        stdin.channel.shutdown_write()
+        stdout.read()
+        err = stderr.read().decode("utf-8", "replace")
+        if stdout.channel.recv_exit_status() != 0:
+            return 126, "", err.strip() or "sudo 未放行该命令"
+
+        run = f"sudo -S -p '' bash {path} {args}".rstrip()
+        stdin, stdout, stderr = client.exec_command(run, timeout=timeout)
+        stdin.write(password + "\n")
+        stdin.flush()
+        stdin.channel.shutdown_write()
+        out = stdout.read().decode("utf-8", "replace")
+        err = stderr.read().decode("utf-8", "replace")
+        return stdout.channel.recv_exit_status(), out, err
+    finally:
+        try:
+            client.exec_command(f"rm -f {path}")
+        except Exception:
+            pass
 
 
 # ---------------- GUI ----------------
@@ -1856,10 +1888,15 @@ class App(tk.Tk):
         if rc == 0 and out.strip() == "0":
             self.post("log", "[修复] 当前为 root，直接修改\n")
             return run_remote_bash(client, SSHD_FIX_SCRIPT, timeout=90, args=args)
-        if not self.sudo_ok(client, cfg["password"]):
+        self.post("log", "[修复] 使用 sudo 提权修改\n")
+        rc, out, err = run_remote_sudo_bash(
+            client, SSHD_FIX_SCRIPT, cfg["password"], timeout=90, args=args
+        )
+        if rc == 126:
             return (
                 5,
-                "[修复] 该账号没有 sudo 权限，无法自动修改 sshd 配置。\n"
+                "[修复] 无法通过 sudo 执行（密码不正确，或 sudo 策略未放行 bash）。\n"
+                f"[修复] {err}\n"
                 "[修复] 请联系管理员以 root 执行（只对当前用户生效）：\n"
                 f"  1) 在 /etc/ssh/sshd_config 末尾追加：\n"
                 f"         Match User {cfg['user']}\n"
@@ -1868,19 +1905,7 @@ class App(tk.Tk):
                 "  3) 重载：systemctl reload sshd",
                 "",
             )
-        self.post("log", "[修复] 使用 sudo 提权修改\n")
-        return run_remote_sudo_bash(client, SSHD_FIX_SCRIPT, timeout=90, args=args)
-
-    @staticmethod
-    def sudo_ok(client, password):
-        try:
-            stdin, stdout, _ = client.exec_command("sudo -S -v -p ''", timeout=20)
-            stdin.write(password + "\n")
-            stdin.flush()
-            stdin.channel.shutdown_write()
-            return stdout.channel.recv_exit_status() == 0
-        except Exception:
-            return False
+        return rc, out, err
 
     def stop_and_restore(self):
         if self.rt.worker and self.rt.worker.is_alive():

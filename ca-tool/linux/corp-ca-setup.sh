@@ -477,19 +477,58 @@ verify_bundles() {
 
 test_url() {
   if [[ -z $TEST_URL ]]; then
+    info "证书生效检查：未指定验证地址，已跳过（可用 --test-url 指定一个 https 地址）"
     return 0
   fi
   if (( DRY_RUN )); then
     printf '[DRY]   curl %s\n' "$TEST_URL"
     return 0
   fi
-  info "测试 HTTPS：$TEST_URL"
-  if curl -sS -o /dev/null -w '  HTTP %{http_code}\n' \
-       --cacert "$BUNDLE_FILE" "$TEST_URL"; then
-    info "TLS 握手成功"
-  else
-    warn "请求失败，请检查代理或证书链是否匹配"
+  local errtmp code rc msg
+  errtmp=$(mktemp)
+  info "证书生效检查：$TEST_URL"
+  rc=0
+  code=$(curl -sS -o /dev/null -w '%{http_code}' --cacert "$BUNDLE_FILE" \
+         "$TEST_URL" 2>"$errtmp") || rc=$?
+
+  # 直连不通时，借登录/交互 shell 加载 ~/.bashrc 里的代理配置再试，
+  # 这样「代理已启动」的情况下能真正验证到证书
+  if [[ $rc == 5 || $rc == 6 || $rc == 7 || $rc == 28 ]]; then
+    info "  直连不通，按登录 shell 环境（含代理设置）重试"
+    rc=0
+    code=$(CACERT="$BUNDLE_FILE" TURL="$TEST_URL" bash -lc \
+      'curl -sS -o /dev/null -w "%{http_code}" --cacert "$CACERT" "$TURL"' \
+      2>"$errtmp") || rc=$?
+    # 部分发行版（如 Ubuntu）的 .bashrc 对非交互 shell 会提前 return，
+    # 再用交互式 shell 读一遍，确保末尾写入的配置能生效
+    if [[ $rc == 5 || $rc == 6 || $rc == 7 || $rc == 28 ]]; then
+      info "  再按交互式 shell 环境重试"
+      rc=0
+      code=$(CACERT="$BUNDLE_FILE" TURL="$TEST_URL" bash -ic \
+        'curl -sS -o /dev/null -w "%{http_code}" --cacert "$CACERT" "$TURL"' \
+        2>"$errtmp") || rc=$?
+    fi
   fi
+  msg=$(head -c 300 "$errtmp" | tr '\n' ' ')
+  rm -f "$errtmp"
+  case $rc in
+    0)
+      info "证书生效检查：通过（HTTP $code）"
+      ;;
+    60|51|58|59|77|83|90|91)
+      warn "证书生效检查：失败（TLS 证书不被信任，curl 退出码 $rc）"
+      warn "  请确认提供的是该站点证书链对应的根证书；$msg"
+      ;;
+    5|6)
+      warn "证书生效检查：跳过（域名无法解析，与证书无关）：$msg"
+      ;;
+    7|28)
+      warn "证书生效检查：跳过（连不上站点，可能未配置代理或网络不通）：$msg"
+      ;;
+    *)
+      warn "证书生效检查：失败（curl 退出码 $rc）：$msg"
+      ;;
+  esac
 }
 
 remove_managed_block() {

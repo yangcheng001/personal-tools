@@ -80,23 +80,36 @@ class RemoteInstaller(threading.Thread):
         rc = stdout.channel.recv_exit_status()
         return rc, out, err
 
-    def stream_exec(self, cmd):
-        """执行并实时回显合并后的 stdout/stderr，返回退出码"""
+    def stream_exec(self, cmd, stdin_data=None, capture=False):
+        """执行并实时回显合并后的 stdout/stderr，返回退出码
+
+        capture=True 时返回 (退出码, 完整输出)，用于识别 sudo 拒绝执行。
+        """
         chan = self.client.get_transport().open_session()
         chan.set_combine_stderr(True)
         chan.exec_command(cmd)
+        if stdin_data is not None:
+            # 用于 sudo -S 从 stdin 读取密码，写完立即关闭写端
+            chan.sendall(stdin_data.encode("utf-8"))
+            chan.shutdown_write()
+        buf = [] if capture else None
         while True:
             if self.cancel.is_set():
                 chan.close()
                 raise RuntimeError("用户已取消")
             if chan.recv_ready():
                 data = chan.recv(4096).decode("utf-8", "replace")
+                if buf is not None:
+                    buf.append(data)
                 self.log(data)
                 continue
             if chan.exit_status_ready() and not chan.recv_ready():
                 break
             time.sleep(0.05)
-        return chan.recv_exit_status()
+        code = chan.recv_exit_status()
+        if buf is not None:
+            return code, "".join(buf)
+        return code
 
     # ---------- 主流程 ----------
 
@@ -180,24 +193,43 @@ class RemoteInstaller(threading.Thread):
                 base_args += " --dry-run"
             if cfg["java"]:
                 base_args += " --java"
+            test_url = cfg.get("test_url", "")
+            if test_url:
+                base_args += f" --test-url {shlex.quote(test_url)}"
             user_opt = f" --user {shlex.quote(cfg['user'])}"
 
+        # 用户级方式的参数：只动该用户的 $HOME，不需要 root，也不支持导入 Java cacerts
+        user_args = base_args
+        if action == "install" and cfg["java"]:
+            user_args = user_args.replace(" --java", "")
+        user_cmd = f"bash {script} {user_args}"
+
+        sudo_stdin = None
         if is_root:
             cmd = f"bash {script} {base_args}{user_opt}"
             self.log(f"[执行] 当前为 root，按系统级{verb}执行\n")
         else:
             self.log("[执行] 当前为普通用户，尝试 sudo 提权…\n")
             rc, _, err = self.exec_simple("sudo -S -v -p ''", cfg["password"] + "\n")
+            allowed = False
             if rc == 0:
-                cmd = f"sudo -n -p '' bash {script} {base_args}{user_opt}"
+                # 密码正确不代表允许执行：企业机器的 sudoers 常只放行特定命令，
+                # 这里用 sudo -l 预检该命令是否被授权（退出码 0 表示允许）
+                check = f"sudo -S -p '' -l bash {script} {base_args}{user_opt}"
+                rc2, _, _ = self.exec_simple(check, cfg["password"] + "\n")
+                allowed = rc2 == 0
+            if allowed:
+                # 不依赖 sudo -v 的时间戳缓存（部分系统按会话/进程记录，换会话就失效），
+                # 直接让 sudo -S 从 stdin 读取密码
+                cmd = f"sudo -S -p '' bash {script} {base_args}{user_opt}"
+                sudo_stdin = cfg["password"] + "\n"
                 self.log(f"[执行] sudo 可用，按系统级{verb}执行（root 权限）\n")
             else:
-                # 没有 sudo 权限：降级为用户级操作，只动该用户的 $HOME
-                user_args = base_args
-                if action == "install" and cfg["java"]:
-                    user_args = user_args.replace(" --java", "")
-                cmd = f"bash {script} {user_args}"
-                self.log(f"[提示] 该用户没有 sudo 权限，自动降级为用户级{verb}（只动 $HOME，无需 root）\n")
+                cmd = user_cmd
+                if rc == 0:
+                    self.log(f"[提示] sudo 未放行该脚本，自动降级为用户级{verb}（只动 $HOME，无需 root）\n")
+                else:
+                    self.log(f"[提示] 该用户没有 sudo 权限，自动降级为用户级{verb}（只动 $HOME，无需 root）\n")
                 if action == "install" and cfg["java"]:
                     self.log("[提示] 用户级安装不支持导入 Java cacerts，已忽略该选项\n")
                 reason = err.strip().splitlines()
@@ -205,7 +237,19 @@ class RemoteInstaller(threading.Thread):
                     self.log(f"[提示] sudo 返回：{reason[-1]}\n")
 
         self.log(f"[执行] {cmd}\n\n")
-        code = self.stream_exec(cmd)
+        if sudo_stdin is None:
+            code = self.stream_exec(cmd)
+        else:
+            code, out = self.stream_exec(cmd, sudo_stdin, capture=True)
+            # 企业机器常见：密码正确，但 sudoers 只放行特定命令，拒绝执行 bash 脚本。
+            # 这种情况自动退回用户级安装。
+            if code != 0 and "not allowed to execute" in out:
+                self.log(f"\n[提示] sudo 未放行该脚本，自动降级为用户级{verb}（只动 $HOME，无需 root）\n")
+                if action == "install" and cfg["java"]:
+                    self.log("[提示] 用户级安装不支持导入 Java cacerts，已忽略该选项\n")
+                cmd = user_cmd
+                self.log(f"[执行] {cmd}\n\n")
+                code = self.stream_exec(cmd)
         self.log(f"\n[执行] 远端退出码：{code}\n")
         if code != 0:
             raise RuntimeError(f"{verb}脚本执行失败（退出码 {code}）")
@@ -243,6 +287,7 @@ class App(object):
         self.var_user = tk.StringVar(value="root")
         self.var_pass = tk.StringVar()
         self.var_cert = tk.StringVar(value=find_local_cert())
+        self.var_test = tk.StringVar(value="https://modelscope.cn")
         self.var_java = tk.BooleanVar(value=False)
         self.var_dry = tk.BooleanVar(value=False)
         self.var_status = tk.StringVar(value="就绪")
@@ -279,6 +324,14 @@ class App(object):
         row.grid(row=1, column=0, columnspan=3, sticky="w", **pad)
         ttk.Checkbutton(row, text="同时导入 Java cacerts", variable=self.var_java).pack(side="left")
         ttk.Checkbutton(row, text="仅预览（--dry-run）", variable=self.var_dry).pack(side="left", padx=12)
+
+        ttk.Label(cert, text="验证地址").grid(row=2, column=0, sticky="e", **pad)
+        ttk.Entry(cert, textvariable=self.var_test).grid(
+            row=2, column=1, sticky="we", **pad
+        )
+        ttk.Label(cert, text="安装后用它实测证书是否生效", foreground="gray").grid(
+            row=2, column=2, sticky="w", **pad
+        )
 
         actions = ttk.Frame(self.root)
         actions.pack(fill="x", padx=10, pady=4)
@@ -349,6 +402,7 @@ class App(object):
             "user": user,
             "password": self.var_pass.get(),
             "cert": cert,
+            "test_url": self.var_test.get().strip(),
             "java": self.var_java.get(),
             "dry_run": self.var_dry.get(),
             "action": action,

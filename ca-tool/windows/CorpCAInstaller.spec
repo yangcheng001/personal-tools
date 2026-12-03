@@ -5,7 +5,7 @@ a = Analysis(
     ['ca_installer_gui.py'],
     pathex=[],
     binaries=[],
-    datas=[('D:/code/PersonalProject/ca-tool/linux/corp-ca-setup.sh', '.')],
+    datas=[('../linux/corp-ca-setup.sh', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
