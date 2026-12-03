@@ -18,11 +18,13 @@ import shlex
 import socket
 import threading
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 import paramiko
 
 APP_TITLE = "服务器外网代理配置工具"
+MAX_SESSIONS = 10
 CONNECT_TIMEOUT = 15
 BEGIN_MARK = "# >>> server-proxy (managed) >>>"
 END_MARK = "# <<< server-proxy <<<"
@@ -318,6 +320,7 @@ class TempListener:
 
 def env_block(listen_ip, listen_port, no_proxy):
     proxy = f"http://{listen_ip}:{listen_port}"
+    defaults = no_proxy.replace('"', "")
     return "\n".join(
         [
             BEGIN_MARK,
@@ -325,8 +328,14 @@ def env_block(listen_ip, listen_port, no_proxy):
             'export https_proxy="$http_proxy"',
             'export HTTP_PROXY="$http_proxy"',
             'export HTTPS_PROXY="$http_proxy"',
-            f'export no_proxy="{no_proxy}"',
-            'export NO_PROXY="$no_proxy"',
+            # 保留用户已有的 no_proxy/NO_PROXY，只追加本次需要的条目；
+            # 重复 source 时不会重复追加同样的条目
+            '__sp_np="${no_proxy:-}${NO_PROXY:+${no_proxy:+,}$NO_PROXY}"',
+            f'case ",$__sp_np," in *,{defaults},*) ;; '
+            f'*) __sp_np="${{__sp_np:+$__sp_np,}}{defaults}" ;; esac',
+            'export no_proxy="$__sp_np"',
+            'export NO_PROXY="$__sp_np"',
+            'unset __sp_np',
             END_MARK,
         ]
     )
@@ -343,8 +352,16 @@ def strip_block_snippet():
 def remote_script(action, listen_ip="", listen_port=0, no_proxy=""):
     if action == "uninstall":
         return strip_block_snippet() + 'echo "[远端] 已移除代理配置"\n'
+    warn = (
+        "if grep -qE '^[[:space:]]*export[[:space:]]+(http_proxy|HTTP_PROXY)=' "
+        '"$HOME/.bashrc" 2>/dev/null; then\n'
+        "  echo '[远端] 提示：~/.bashrc 里已有 http_proxy 配置，"
+        "本工具写入的配置排在其后，会覆盖该值；停止并还原后恢复原来的配置'\n"
+        "fi\n"
+    )
     return (
         strip_block_snippet()
+        + warn
         + "cat >> \"$HOME/.bashrc\" <<'PROXY_EOF'\n"
         + env_block(listen_ip, listen_port, no_proxy)
         + "\nPROXY_EOF\n"
@@ -378,25 +395,231 @@ def run_remote_sudo_bash(client, snippet, timeout=90, args=""):
 
 # ---------------- GUI ----------------
 
+class Session:
+    """一个服务器的配置与运行状态；切换标签时整体切换。"""
+
+    def __init__(self, name):
+        self.name = name
+        self.data = {
+            "host": "",
+            "port": "22",
+            "user": "",
+            "password": "",
+            "mode": "direct",
+            "listen_ip": "",
+            "listen_port": "7000",
+            "remote_port": "7899",
+            "proxy_host": "",
+            "proxy_port": "8080",
+            "test_url": TEST_URL,
+        }
+        self.worker = None
+        self.busy = False
+        self.forwarder = None
+        self.tunnel_client = None
+        self.tunnel_port = None
+        self.tunnel_cfg = None
+        self.want_tunnel = False
+        self.remote_configured = False
+        self.active = None
+        self.probe_cfg = None
+        self.status = "就绪"
+        self.closed = False
+
+
+class TabStrip(tk.Canvas):
+    """自绘标签条：每个标签内是「名称 + ×」，末尾单独一个「＋」标签。
+
+    vista 主题下 ttk.Notebook 的 bbox() 恒返回 0，无法把关闭按钮放进标签，
+    因此这里直接用 Canvas 绘制，配色与 Windows 经典标签一致。
+    """
+
+    FONT = ("Microsoft YaHei UI", 9)
+    TOP_GAP = 3
+    PAD = 11
+    CLOSE_W = 18
+    GAP = 2
+    PLUS_W = 30
+
+    C_BG = "#f5f5f5"
+    C_BORDER = "#c9c9c9"
+    C_TAB = "#f0f0f0"
+    C_TAB_ACTIVE = "#ffffff"
+    C_TEXT = "#333333"
+    C_CLOSE = "#8a8a8a"
+    C_CLOSE_HOT = "#c42b1c"
+
+    def __init__(self, master, on_select, on_close, on_add, **kw):
+        super().__init__(
+            master, height=30, highlightthickness=0, bd=0, bg=self.C_BG, **kw
+        )
+        self.on_select = on_select
+        self.on_close = on_close
+        self.on_add = on_add
+        self.names = []
+        self.selected = 0
+        self._boxes = []
+        self.plus_x = 0
+        self.plus_w = self.PLUS_W
+        self._hot_close = None
+        self.font = tkfont.Font(family=self.FONT[0], size=self.FONT[1])
+        self.bind("<Button-1>", self._on_click)
+        self.bind("<Motion>", self._on_motion)
+        self.bind("<Leave>", lambda _e: self._set_hot(None))
+        self.bind("<Configure>", lambda _e: self.redraw())
+
+    # ---- 对外接口 ----
+    def set_tabs(self, names, selected):
+        self.names = list(names)
+        self.selected = selected
+        self._hot_close = None
+        self.redraw()
+
+    def select(self, index):
+        if 0 <= index < len(self.names):
+            self.selected = index
+            self.redraw()
+
+    # ---- 布局 ----
+    def _layout(self, width):
+        natural = [
+            self.font.measure(name) + self.PAD * 2 + self.CLOSE_W
+            for name in self.names
+        ]
+        avail = max(10, width - self.PLUS_W - self.GAP)
+        if self.names and sum(natural) > avail:
+            each = max(46, avail // len(self.names))
+            widths = [each] * len(self.names)
+        else:
+            widths = natural
+        boxes, x = [], 0
+        for w in widths:
+            boxes.append((x, w))
+            x += w
+        self.plus_x = x + self.GAP
+        self.plus_w = max(22, min(self.PLUS_W, width - self.plus_x - 1))
+        return boxes
+
+    def _fit(self, name, width):
+        if width <= 0:
+            return ""
+        if self.font.measure(name) <= width:
+            return name
+        while name and self.font.measure(name + "…") > width:
+            name = name[:-1]
+        return (name + "…") if name else ""
+
+    # ---- 绘制 ----
+    def redraw(self):
+        self.delete("all")
+        width = max(self.winfo_width(), 10)
+        height = max(self.winfo_height(), 30)
+        bottom = height - 1
+        top = self.TOP_GAP
+        self._boxes = self._layout(width)
+        # 整条分隔线，选中标签的白色底边会把它盖住
+        self.create_line(0, bottom, width, bottom, fill=self.C_BORDER)
+        for i, (x, w) in enumerate(self._boxes):
+            active = i == self.selected
+            tag = f"tab_{i}"
+            self.create_polygon(
+                x, bottom,
+                x + 2, top + 3,
+                x + 6, top,
+                x + w - 6, top,
+                x + w - 2, top + 3,
+                x + w, bottom,
+                fill=self.C_TAB_ACTIVE if active else self.C_TAB,
+                outline=self.C_BORDER,
+                tags=(tag,),
+            )
+            if active:
+                # 盖住底边，让选中标签与下方内容连成一体
+                self.create_line(
+                    x + 1, bottom, x + w - 1, bottom,
+                    fill=self.C_TAB_ACTIVE, tags=(tag,),
+                )
+            text_w = w - self.PAD * 2 - self.CLOSE_W
+            self.create_text(
+                x + self.PAD, (top + bottom) // 2,
+                text=self._fit(self.names[i], text_w),
+                anchor="w", fill=self.C_TEXT, font=self.FONT, tags=(tag,),
+            )
+            self.create_text(
+                x + w - self.CLOSE_W // 2 - 3, (top + bottom) // 2,
+                text="×",
+                fill=self.C_CLOSE_HOT if self._hot_close == i else self.C_CLOSE,
+                font=(self.FONT[0], 10),
+                tags=(f"close_{i}",),
+            )
+        px, pw = self.plus_x, self.plus_w
+        self.create_polygon(
+            px, bottom,
+            px + 2, top + 3,
+            px + 6, top,
+            px + pw - 6, top,
+            px + pw - 2, top + 3,
+            px + pw, bottom,
+            fill=self.C_TAB, outline=self.C_BORDER, tags=("plus",),
+        )
+        self.create_text(
+            px + pw // 2, (top + bottom) // 2,
+            text="＋", fill=self.C_TEXT, font=(self.FONT[0], 10), tags=("plus",),
+        )
+
+    # ---- 交互 ----
+    def _hit(self, x, y):
+        """按坐标判断点中了什么：('close', i) / ('tab', i) / ('plus', None)。"""
+        if y < 0 or y > self.winfo_height():
+            return None
+        for i, (bx, bw) in enumerate(self._boxes):
+            if bx <= x < bx + bw:
+                if x >= bx + bw - self.CLOSE_W - 4:
+                    return ("close", i)
+                return ("tab", i)
+        if self.plus_x <= x < self.plus_x + self.plus_w:
+            return ("plus", None)
+        return None
+
+    def _on_click(self, event):
+        hit = self._hit(event.x, event.y)
+        if not hit:
+            return
+        kind, index = hit
+        if kind == "close":
+            self.on_close(index)
+        elif kind == "tab":
+            self.on_select(index)
+        else:
+            self.on_add()
+
+    def _on_motion(self, event):
+        hit = self._hit(event.x, event.y)
+        hot = hit[1] if hit and hit[0] == "close" else None
+        self._set_hot(hot)
+
+    def _set_hot(self, hot):
+        if hot == self._hot_close:
+            return
+        self._hot_close = hot
+        self.redraw()
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("720x620")
+        self.geometry("720x660")
         self.resizable(False, False)
-        self.worker = None
-        self.forwarder = None
-        self.tunnel_client = None
-        self.tunnel_port = None
-        self.remote_configured = False
-        self.active = None
-        self.want_tunnel = False
-        self.tunnel_cfg = None
+        self.sessions = [Session("服务器1")]
+        self.session_seq = 1
+        self.rt = self.sessions[0]
         self.tray_icon = None
         self.monitor_stop = threading.Event()
         self.events = queue.Queue()
         self.build_ui()
-        self.on_mode_change()
+        self.load_session()
+        self.rebuild_tabs()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.bind("<Unmap>", self.on_unmap)
         self.after(120, self.poll)
@@ -405,6 +628,10 @@ class App(tk.Tk):
 
     def build_ui(self):
         pad = {"padx": 8, "pady": 5}
+        self.tabs = TabStrip(
+            self, self.switch_session, self.close_session, self.add_session
+        )
+        self.tabs.pack(fill="x", padx=8, pady=(6, 0))
         server = ttk.LabelFrame(self, text="服务器")
         server.pack(fill="x", **pad)
         self.var_host = tk.StringVar()
@@ -532,6 +759,144 @@ class App(tk.Tk):
         self.log_text = tk.Text(self, height=17, wrap="word", state="disabled")
         self.log_text.pack(fill="both", expand=True, padx=8, pady=(4, 8))
 
+    # ---------- 多服务器标签 ----------
+
+    def field_vars(self):
+        return {
+            "host": self.var_host,
+            "port": self.var_port,
+            "user": self.var_user,
+            "password": self.var_pass,
+            "mode": self.var_mode,
+            "listen_ip": self.var_listen_ip,
+            "listen_port": self.var_listen_port,
+            "remote_port": self.var_remote_port,
+            "proxy_host": self.var_proxy_host,
+            "proxy_port": self.var_proxy_port,
+            "test_url": self.var_test_url,
+        }
+
+    def save_session(self):
+        for key, var in self.field_vars().items():
+            self.rt.data[key] = var.get()
+        self.rt.status = self.var_status.get()
+
+    def load_session(self):
+        for key, var in self.field_vars().items():
+            var.set(self.rt.data.get(key, ""))
+        self.var_status.set(self.rt.status)
+        self.on_mode_change()
+        self.refresh_buttons()
+
+    def rebuild_tabs(self):
+        self.tabs.set_tabs(
+            [session.name for session in self.sessions],
+            self.sessions.index(self.rt),
+        )
+
+    def select_tab(self, index):
+        self.tabs.select(index)
+
+    def add_session(self):
+        if self.rt.busy:
+            self.select_tab(self.sessions.index(self.rt))
+            return
+        if len(self.sessions) >= MAX_SESSIONS:
+            messagebox.showwarning(
+                APP_TITLE, f"最多同时管理 {MAX_SESSIONS} 个服务器，请先关闭不用的标签"
+            )
+            self.select_tab(self.sessions.index(self.rt))
+            return
+        self.save_session()
+        self.session_seq += 1
+        session = Session(f"服务器{self.session_seq}")
+        self.sessions.append(session)
+        self.rt = session
+        self.load_session()
+        self.rebuild_tabs()
+
+    def close_session(self, index):
+        session = self.sessions[index]
+        if session is self.rt and session.busy:
+            messagebox.showwarning(APP_TITLE, "当前操作尚未结束，请稍后再关闭")
+            return
+        active = session.remote_configured or session.forwarder or session.tunnel_client
+        if active:
+            answer = messagebox.askyesnocancel(
+                APP_TITLE,
+                f"关闭 {session.name}？映射和隧道会停止。\n是否先还原服务器配置？",
+            )
+            if answer is None:
+                return
+            if answer:
+                cfg = self.session_conn_cfg(session)
+                if cfg is None:
+                    self._stop_session(session)
+                else:
+                    self.log(f"\n[关闭] 还原 {session.name} …\n")
+                    self._restore_session(session, cfg, self.log)
+            else:
+                self._stop_session(session)
+        session.closed = True
+        was_current = session is self.rt
+        self.sessions.remove(session)
+        if not self.sessions:
+            self.session_seq += 1
+            self.sessions.append(Session(f"服务器{self.session_seq}"))
+            self.rt = self.sessions[0]
+            self.load_session()
+        elif was_current:
+            self.rt = self.sessions[min(index, len(self.sessions) - 1)]
+            self.load_session()
+        self.rebuild_tabs()
+
+    def switch_session(self, index):
+        if self.sessions[index] is self.rt:
+            return
+        if self.rt.busy:
+            messagebox.showwarning(APP_TITLE, "当前操作尚未结束，请稍后再切换服务器")
+            self.select_tab(self.sessions.index(self.rt))
+            return
+        self.save_session()
+        self.rt = self.sessions[index]
+        self.load_session()
+        self.select_tab(index)
+
+    def refresh_buttons(self):
+        busy = bool(self.rt.busy)
+        state = "disabled" if busy else "normal"
+        self.btn_start.configure(state=state)
+        self.btn_test.configure(state=state)
+        self.btn_probe.configure(state=state)
+        if not busy and (
+            self.rt.remote_configured or self.rt.forwarder or self.rt.tunnel_client
+        ):
+            self.btn_stop.configure(state="normal")
+        else:
+            self.btn_stop.configure(state="disabled")
+
+    @staticmethod
+    def session_conn_cfg(session):
+        data = session.data
+        host = (data.get("host") or "").strip()
+        if not host:
+            return None
+        try:
+            port = int((data.get("port") or "22").strip())
+        except ValueError:
+            port = 22
+        return {
+            "host": host,
+            "port": port,
+            "user": (data.get("user") or "").strip(),
+            "password": data.get("password") or "",
+        }
+
+    def any_active(self):
+        return any(
+            s.remote_configured or s.forwarder or s.tunnel_client for s in self.sessions
+        )
+
     # ---------- 事件 ----------
 
     def log(self, text):
@@ -612,17 +977,17 @@ class App(tk.Tk):
 
     def auto_remote_port(self):
         """让服务器 sshd 分配一个可用端口，成功后取消占用并填回输入框。"""
-        if self.worker and self.worker.is_alive():
+        if self.rt.worker and self.rt.worker.is_alive():
             return
         cfg, err = self.validate(need_forwarder=False)
         if err:
             messagebox.showwarning(APP_TITLE, err)
             return
         self.set_running(True, "分配端口…")
-        self.worker = threading.Thread(
+        self.rt.worker = threading.Thread(
             target=self._auto_remote_port_flow, args=(cfg,), daemon=True
         )
-        self.worker.start()
+        self.rt.worker.start()
 
     def _auto_remote_port_flow(self, cfg):
         client = None
@@ -645,7 +1010,7 @@ class App(tk.Tk):
                 client.close()
 
     def on_auto_port(self, port, err):
-        self.worker = None
+        self.rt.worker = None
         if err:
             self.set_running(False, "分配失败")
             self.log(f"\n[分配] {err}\n")
@@ -759,45 +1124,47 @@ class App(tk.Tk):
     # ---------- 主流程 ----------
 
     def start(self):
-        if self.worker and self.worker.is_alive():
+        if self.rt.worker and self.rt.worker.is_alive():
             return
         cfg, err = self.validate()
         if err:
             messagebox.showwarning(APP_TITLE, err)
             return
-        self.clear_log()
+        self.log(f"\n========== {self.rt.name} ==========\n")
         self.set_running(True, "配置中…")
-        self.worker = threading.Thread(target=self._start_flow, args=(cfg,), daemon=True)
-        self.worker.start()
+        self.rt.worker = threading.Thread(
+            target=self._start_flow, args=(cfg,), daemon=True
+        )
+        self.rt.worker.start()
 
     def _start_flow(self, cfg):
+        rt = self.rt
         # 重新启动前清理上一次的映射/隧道，避免端口被自己占用
-        self.want_tunnel = False
-        self.tunnel_cfg = None
-        if self.tunnel_client is not None:
+        rt.want_tunnel = False
+        rt.tunnel_cfg = None
+        if rt.tunnel_client is not None:
             self.post("log", "[隧道] 关闭上一次的隧道连接\n")
-            self._close_tunnel()
-        if self.forwarder:
-            self.forwarder.stop()
-            self.forwarder = None
-        self.remote_configured = False
-        self.active = None
+            self._close_tunnel(rt)
+        if rt.forwarder:
+            rt.forwarder.stop()
+            rt.forwarder = None
+        rt.remote_configured = False
+        rt.active = None
 
         if cfg["mode"] == "direct":
             try:
-                self.forwarder = Forwarder(
+                rt.forwarder = Forwarder(
                     cfg["listen_ip"],
                     cfg["listen_port"],
                     cfg["proxy_host"],
                     cfg["proxy_port"],
                     lambda t: self.post("log", t),
                 )
-                self.forwarder.start()
-                # 端口留空时系统已分配实际端口，后续远端配置必须用它
-                cfg["listen_ip"] = self.forwarder.listen_ip
-                cfg["listen_port"] = self.forwarder.listen_port
+                rt.forwarder.start()
+                cfg["listen_ip"] = rt.forwarder.listen_ip
+                cfg["listen_port"] = rt.forwarder.listen_port
             except RuntimeError as exc:
-                self.forwarder = None
+                rt.forwarder = None
                 self.post("done", (False, str(exc) + "\n请检查端口是否被占用。"))
                 return
 
@@ -806,17 +1173,17 @@ class App(tk.Tk):
         try:
             client = self.connect(cfg)
             if cfg["mode"] == "tunnel":
-                self.open_tunnel(client, cfg)
-            ok, msg = self.apply_remote(client, cfg)
+                self.open_tunnel(rt, client, cfg)
+            ok, msg = self.apply_remote(rt, client, cfg)
             # 只要远端配置已写入，就保留隧道，便于直接重试「测试网络访问」
-            keep_client = cfg["mode"] == "tunnel" and self.remote_configured
+            keep_client = cfg["mode"] == "tunnel" and rt.remote_configured
             if not ok:
                 self.post("done", (False, msg))
                 return
-            self.active = (cfg["listen_ip"], cfg["listen_port"])
+            rt.active = (cfg["listen_ip"], cfg["listen_port"])
             if cfg["mode"] == "tunnel":
-                self.want_tunnel = True
-                self.tunnel_cfg = dict(cfg)
+                rt.want_tunnel = True
+                rt.tunnel_cfg = dict(cfg)
             self.post("done", (True, "配置完成，可在服务器新终端中直接访问外网。"))
         except paramiko.AuthenticationException:
             self.post("done", (False, "用户名或密码错误（也可能服务器禁用了密码登录）"))
@@ -826,17 +1193,17 @@ class App(tk.Tk):
             self.post("done", (False, f"网络错误：{exc}"))
         finally:
             if not keep_client:
-                if client is not None and self.tunnel_client is client:
-                    self._close_tunnel()
+                if client is not None and rt.tunnel_client is client:
+                    self._close_tunnel(rt)
                 elif client is not None:
                     client.close()
-            if not self.remote_configured:
-                self.active = None
-                if self.forwarder:
-                    self.forwarder.stop()
-                    self.forwarder = None
+            if not rt.remote_configured:
+                rt.active = None
+                if rt.forwarder:
+                    rt.forwarder.stop()
+                    rt.forwarder = None
 
-    def open_tunnel(self, client, cfg):
+    def open_tunnel(self, session, client, cfg):
         transport = client.get_transport()
         target = (cfg["proxy_host"], cfg["proxy_port"])
         log = lambda t: self.post("log", t)  # noqa: E731
@@ -850,9 +1217,8 @@ class App(tk.Tk):
 
         requested = cfg["remote_port"]
         port = transport.request_port_forward("127.0.0.1", requested, handler)
-        self.tunnel_client = client
-        self.tunnel_port = port
-        # 端口留空（0）时由服务器分配，后续检查与远端配置都要用实际端口
+        session.tunnel_client = client
+        session.tunnel_port = port
         cfg["listen_ip"] = "127.0.0.1"
         cfg["listen_port"] = port
         cfg["remote_port"] = port
@@ -917,12 +1283,12 @@ class App(tk.Tk):
                 except Exception:
                     pass
 
-    def _close_tunnel(self):
+    def _close_tunnel(self, session):
         """取消远端端口转发并关闭隧道连接。"""
-        client = self.tunnel_client
-        port = self.tunnel_port
-        self.tunnel_client = None
-        self.tunnel_port = None
+        client = session.tunnel_client
+        port = session.tunnel_port
+        session.tunnel_client = None
+        session.tunnel_port = None
         if client is None:
             return
         try:
@@ -953,7 +1319,7 @@ class App(tk.Tk):
         self.post("log", "[SSH] 连接成功\n")
         return client
 
-    def apply_remote(self, client, cfg):
+    def apply_remote(self, session, client, cfg):
         listen = f"{cfg['listen_ip']}:{cfg['listen_port']}"
         check = (
             f"timeout 4 bash -c '</dev/tcp/{cfg['listen_ip']}/{cfg['listen_port']}' "
@@ -987,7 +1353,7 @@ class App(tk.Tk):
         if rc != 0:
             return False, f"写入 ~/.bashrc 失败（退出码 {rc}）"
 
-        self.remote_configured = True
+        session.remote_configured = True
         url = cfg.get("test_url", TEST_URL)
         self.post("log", f"\n[测试] 通过代理访问 {url} …\n")
         code, err_text = self.curl_test(client, cfg, url)
@@ -1023,7 +1389,7 @@ class App(tk.Tk):
         return code, err
 
     def test_only(self):
-        if self.worker and self.worker.is_alive():
+        if self.rt.worker and self.rt.worker.is_alive():
             return
         cfg, err = self.validate()
         if err:
@@ -1031,27 +1397,29 @@ class App(tk.Tk):
             return
         if cfg["mode"] == "tunnel":
             want = cfg["remote_port"]
-            if not self.tunnel_client or (want and self.tunnel_port != want):
+            if not self.rt.tunnel_client or (want and self.rt.tunnel_port != want):
                 messagebox.showwarning(
                     APP_TITLE, "隧道尚未建立（或端口已变更），请先点「启动并配置」"
                 )
                 return
-        elif not self.forwarder:
+        elif not self.rt.forwarder:
             messagebox.showwarning(APP_TITLE, "本机映射未启动，请先点「启动并配置」")
             return
         self.set_running(True, "测试中…")
-        self.worker = threading.Thread(target=self._test_flow, args=(cfg,), daemon=True)
-        self.worker.start()
+        self.rt.worker = threading.Thread(
+            target=self._test_flow, args=(cfg,), daemon=True
+        )
+        self.rt.worker.start()
 
     def _test_flow(self, cfg):
-        # 端口留空自动分配时，用实际生效的端口
+        rt = self.rt
         cfg = dict(cfg)
-        if cfg["mode"] == "tunnel" and self.tunnel_port:
-            cfg["listen_ip"], cfg["listen_port"] = "127.0.0.1", self.tunnel_port
-        elif cfg["mode"] == "direct" and self.forwarder:
-            cfg["listen_ip"] = self.forwarder.listen_ip
-            cfg["listen_port"] = self.forwarder.listen_port
-        reuse = self.tunnel_client if cfg["mode"] == "tunnel" else None
+        if cfg["mode"] == "tunnel" and rt.tunnel_port:
+            cfg["listen_ip"], cfg["listen_port"] = "127.0.0.1", rt.tunnel_port
+        elif cfg["mode"] == "direct" and rt.forwarder:
+            cfg["listen_ip"] = rt.forwarder.listen_ip
+            cfg["listen_port"] = rt.forwarder.listen_port
+        reuse = rt.tunnel_client if cfg["mode"] == "tunnel" else None
         client = None
         try:
             client = reuse or self.connect(cfg)
@@ -1076,13 +1444,13 @@ class App(tk.Tk):
     # ---------- 支持性检测 ----------
 
     def probe(self):
-        if self.worker and self.worker.is_alive():
+        if self.rt.worker and self.rt.worker.is_alive():
             return
         cfg, err = self.validate(need_forwarder=False)
         if err:
             messagebox.showwarning(APP_TITLE, err)
             return
-        self.probe_cfg = cfg
+        self.rt.probe_cfg = cfg
 
         if cfg["mode"] == "tunnel":
             try:
@@ -1097,10 +1465,10 @@ class App(tk.Tk):
             cfg["remote_port"] = port
             cfg["probe_ip"] = "127.0.0.1"
             self.set_running(True, "检测中…")
-            self.worker = threading.Thread(
+            self.rt.worker = threading.Thread(
                 target=self._probe_tunnel_flow, args=(cfg,), daemon=True
             )
-            self.worker.start()
+            self.rt.worker.start()
             return
 
         ip = self.var_listen_ip.get().strip() or detect_local_ip(cfg["host"])
@@ -1122,19 +1490,22 @@ class App(tk.Tk):
         cfg["probe_ip"] = ip
         cfg["probe_port"] = port
         self.set_running(True, "检测中…")
-        self.worker = threading.Thread(target=self._probe_flow, args=(cfg,), daemon=True)
-        self.worker.start()
+        self.rt.worker = threading.Thread(
+            target=self._probe_flow, args=(cfg,), daemon=True
+        )
+        self.rt.worker.start()
 
     def _probe_flow(self, cfg):
+        rt = self.rt
         ip, port = cfg["probe_ip"], cfg["probe_port"]
         client = None
         temp = None
         try:
             self.post("log", f"\n[检测] 临时监听 {ip}:{port}，测试服务器能否连入 …\n")
             reuse = (
-                self.forwarder
-                and self.forwarder.listen_ip == ip
-                and self.forwarder.listen_port == port
+                rt.forwarder
+                and rt.forwarder.listen_ip == ip
+                and rt.forwarder.listen_port == port
             )
             if reuse:
                 self.post("log", f"[检测] 复用现有映射 {ip}:{port}\n")
@@ -1175,23 +1546,24 @@ class App(tk.Tk):
                 client.close()
 
     def _probe_tunnel_flow(self, cfg):
+        rt = self.rt
         client = None
         ip = cfg.get("probe_ip", "127.0.0.1")
         port = cfg.get("remote_port", 0)
         try:
             # 隧道已在本机运行时，直接用它作为"支持"的证据
-            live = self.tunnel_client
+            live = rt.tunnel_client
             transport = live.get_transport() if live else None
             if (
                 transport is not None
                 and transport.is_active()
-                and (port == 0 or port == self.tunnel_port)
+                and (port == 0 or port == rt.tunnel_port)
             ):
                 self.post(
                     "log",
-                    f"[检测] 隧道已在 127.0.0.1:{self.tunnel_port} 运行，无需重复检测\n",
+                    f"[检测] 隧道已在 127.0.0.1:{rt.tunnel_port} 运行，无需重复检测\n",
                 )
-                self.post("probe_tunnel", (True, f"隧道已在 127.0.0.1:{self.tunnel_port} 运行"))
+                self.post("probe_tunnel", (True, f"隧道已在 127.0.0.1:{rt.tunnel_port} 运行"))
                 return
             target = f"{ip}:{port}" if port else f"{ip}:自动分配"
             self.post("log", f"\n[检测] 检查服务器是否允许在 {target} 建立反向转发 …\n")
@@ -1266,7 +1638,7 @@ class App(tk.Tk):
             messagebox.showwarning(APP_TITLE, "不支持直连映射，只能使用 SSH 反向隧道。")
 
     def on_probe_tunnel(self, ok, detail):
-        self.worker = None  # 检测线程已结束，避免阻断后续修复
+        self.rt.worker = None  # 检测线程已结束，避免阻断后续修复
         if ok is None:
             self.set_running(False, "检测失败")
             self.log(f"\n[检测] {detail}\n")
@@ -1289,16 +1661,16 @@ class App(tk.Tk):
             self.fix_forwarding()
 
     def fix_forwarding(self):
-        if self.worker and self.worker.is_alive():
+        if self.rt.worker and self.rt.worker.is_alive():
             return
-        if not self.probe_cfg:
+        if not self.rt.probe_cfg:
             messagebox.showwarning(APP_TITLE, "请先执行一次检测")
             return
         self.set_running(True, "修复中…")
-        self.worker = threading.Thread(
-            target=self._fix_forwarding_flow, args=(self.probe_cfg,), daemon=True
+        self.rt.worker = threading.Thread(
+            target=self._fix_forwarding_flow, args=(self.rt.probe_cfg,), daemon=True
         )
-        self.worker.start()
+        self.rt.worker.start()
 
     def _fix_forwarding_flow(self, cfg):
         client = None
@@ -1388,44 +1760,51 @@ class App(tk.Tk):
             return False
 
     def stop_and_restore(self):
-        if self.worker and self.worker.is_alive():
+        if self.rt.worker and self.rt.worker.is_alive():
             return
         cfg, err = self.validate(need_forwarder=False)
         if err:
             messagebox.showwarning(APP_TITLE, err)
             return
-        self.want_tunnel = False
+        self.rt.want_tunnel = False
         self.set_running(True, "还原中…")
-        self.worker = threading.Thread(target=self._restore_flow, args=(cfg,), daemon=True)
-        self.worker.start()
+        self.rt.worker = threading.Thread(
+            target=self._restore_flow, args=(cfg,), daemon=True
+        )
+        self.rt.worker.start()
 
     def _restore_flow(self, cfg):
+        rt = self.rt
+        self._restore_session(rt, cfg, lambda t: self.post("log", t))
+        self.post("done", (True, "已停止映射并还原服务器配置"))
+
+    def _restore_session(self, session, cfg, log):
+        """同步还原一个服务器的映射与远端配置，退出程序时也复用。"""
+        session.want_tunnel = False
         client = None
         try:
-            if self.remote_configured:
+            if session.remote_configured:
                 client = self.connect(cfg)
                 rc, out, err = run_remote_bash(client, remote_script("uninstall"))
-                self.post("log", out + err)
+                log(out + err)
                 if rc == 0:
-                    self.remote_configured = False
-                    self.post("log", "[还原] 服务器 ~/.bashrc 中的代理配置已移除\n")
+                    session.remote_configured = False
+                    log("[还原] 服务器 ~/.bashrc 中的代理配置已移除\n")
                 else:
-                    self.post("log", f"[还原] 远端返回 {rc}\n")
+                    log(f"[还原] 远端返回 {rc}\n")
         except Exception as exc:
-            self.post("log", f"[还原] 失败：{exc}\n")
+            log(f"[还原] 失败：{exc}\n")
         finally:
-            self.want_tunnel = False
-            self.tunnel_cfg = None
+            session.tunnel_cfg = None
             if client:
                 client.close()
-            if self.tunnel_client is not None:
-                self._close_tunnel()
-                self.post("log", "[隧道] 已关闭 SSH 反向隧道\n")
-            if self.forwarder:
-                self.forwarder.stop()
-                self.forwarder = None
-            self.active = None
-            self.post("done", (True, "已停止映射并还原服务器配置"))
+            if session.tunnel_client is not None:
+                self._close_tunnel(session)
+                log("[隧道] 已关闭 SSH 反向隧道\n")
+            if session.forwarder:
+                session.forwarder.stop()
+                session.forwarder = None
+            session.active = None
 
     # ---------- 状态 ----------
 
@@ -1447,16 +1826,8 @@ class App(tk.Tk):
             messagebox.showwarning(APP_TITLE, "测试失败，详情见日志。")
 
     def set_running(self, running, status):
-        state = "disabled" if running else "normal"
-        self.btn_start.configure(state=state)
-        self.btn_test.configure(state=state)
-        self.btn_probe.configure(state=state)
-        if not running and (
-            self.remote_configured or self.forwarder or self.tunnel_client
-        ):
-            self.btn_stop.configure(state="normal")
-        else:
-            self.btn_stop.configure(state="disabled")
+        self.rt.busy = running
+        self.refresh_buttons()
         self.var_status.set(status)
 
     def clear_log(self):
@@ -1482,7 +1853,7 @@ class App(tk.Tk):
             menu = pystray.Menu(
                 pystray.MenuItem("显示窗口", lambda *_: self.post("cmd", "show"), default=True),
                 pystray.MenuItem("测试网络访问", lambda *_: self.post("cmd", "test")),
-                pystray.MenuItem("停止并还原", lambda *_: self.post("cmd", "stop")),
+                pystray.MenuItem("停止并还原（当前服务器）", lambda *_: self.post("cmd", "stop")),
                 pystray.MenuItem("退出", lambda *_: self.post("cmd", "exit")),
             )
             self.tray_icon = pystray.Icon("ServerProxyTool", image, APP_TITLE, menu)
@@ -1511,31 +1882,38 @@ class App(tk.Tk):
                 pass
 
     def _monitor_loop(self):
-        """定时检查隧道连接，断开后自动重建（远端 ~/.bashrc 不需要重写）。"""
-        fails = 0
+        """定时检查所有服务器的隧道，断开后自动重建（远端 ~/.bashrc 不需要重写）。"""
+        fails = {}
         while not self.monitor_stop.wait(4):
-            if not self.want_tunnel or not self.tunnel_cfg:
-                fails = 0
-                continue
-            client = self.tunnel_client
-            transport = client.get_transport() if client else None
-            if transport is not None and transport.is_active():
-                fails = 0
-                continue
-            cfg = self.tunnel_cfg
-            self.post("log", "\n[重连] 隧道连接已断开，正在重连 …\n")
-            self._close_tunnel()
-            try:
-                self.open_tunnel(self.connect(cfg), cfg)
-                fails = 0
-                self.post("log", "[重连] 隧道已恢复，服务器代理继续可用\n")
-            except Exception as exc:
-                fails += 1
-                if fails == 1 or fails % 15 == 0:
+            for session in list(self.sessions):
+                if session.closed:
+                    continue
+                if not session.want_tunnel or not session.tunnel_cfg:
+                    fails.pop(session.name, None)
+                    continue
+                client = session.tunnel_client
+                transport = client.get_transport() if client else None
+                if transport is not None and transport.is_active():
+                    fails[session.name] = 0
+                    continue
+                cfg = session.tunnel_cfg
+                self.post("log", f"\n[{session.name}] 隧道连接已断开，正在重连 …\n")
+                self._close_tunnel(session)
+                try:
+                    self.open_tunnel(session, self.connect(cfg), cfg)
+                    fails[session.name] = 0
                     self.post(
-                        "log",
-                        f"[重连] 第 {fails} 次失败：{exc}（每 4 秒持续重试）\n",
+                        "log", f"[{session.name}] 隧道已恢复，服务器代理继续可用\n"
                     )
+                except Exception as exc:
+                    count = fails.get(session.name, 0) + 1
+                    fails[session.name] = count
+                    if count == 1 or count % 15 == 0:
+                        self.post(
+                            "log",
+                            f"[{session.name}] 第 {count} 次重连失败：{exc}"
+                            "（每 4 秒持续重试）\n",
+                        )
 
     def on_close(self):
         if self.tray_icon is not None:
@@ -1544,7 +1922,13 @@ class App(tk.Tk):
         self.exit_app()
 
     def exit_app(self):
-        if not self.remote_configured and not self.forwarder and not self.tunnel_client:
+        self.save_session()
+        active = [
+            s
+            for s in self.sessions
+            if s.remote_configured or s.forwarder or s.tunnel_client
+        ]
+        if not active:
             self._shutdown()
             return
         answer = messagebox.askyesnocancel(
@@ -1554,18 +1938,29 @@ class App(tk.Tk):
         if answer is None:
             return
         if answer:
-            cfg, err = self.validate(need_forwarder=False)
-            if err:
-                messagebox.showwarning(APP_TITLE, "无法还原：" + err)
-                return
-            self._restore_flow(cfg)
+            for session in active:
+                cfg = self.session_conn_cfg(session)
+                if cfg is None:
+                    self.log(f"\n[退出] {session.name} 缺少服务器地址，跳过还原\n")
+                    self._stop_session(session)
+                    continue
+                self.log(f"\n[退出] 还原 {session.name} …\n")
+                self._restore_session(session, cfg, self.log)
         else:
-            self.want_tunnel = False
-            self.tunnel_cfg = None
-            self._close_tunnel()
-            if self.forwarder:
-                self.forwarder.stop()
+            for session in active:
+                self._stop_session(session)
         self._shutdown()
+
+    def _stop_session(self, session):
+        """只断开映射/隧道，不改远端配置。"""
+        session.want_tunnel = False
+        session.tunnel_cfg = None
+        if session.tunnel_client is not None:
+            self._close_tunnel(session)
+        if session.forwarder:
+            session.forwarder.stop()
+            session.forwarder = None
+        session.active = None
 
     def _shutdown(self):
         self.monitor_stop.set()
