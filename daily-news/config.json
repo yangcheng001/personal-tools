@@ -1,0 +1,14 @@
+{
+  "webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/eb8857f2-31dc-42fe-8592-61cf758b8b95",
+  "topics": [
+    "AI / 大模型：模型发布、能力更新、开源项目、头部公司动态",
+    "模型测评：新模型 benchmark 成绩、LMArena / Artificial Analysis 等榜单变化、独立评测结论"
+  ],
+  "sections": [
+    "一、大模型与产品动态",
+    "二、模型测评与榜单",
+    "今日观察"
+  ],
+  "max_items": 15,
+  "recency_hours": 24
+}
