@@ -425,6 +425,7 @@ class Session:
         self.probe_cfg = None
         self.status = "就绪"
         self.closed = False
+        self.logs = []
 
 
 class TabStrip(tk.Canvas):
@@ -787,6 +788,7 @@ class App(tk.Tk):
         self.var_status.set(self.rt.status)
         self.on_mode_change()
         self.refresh_buttons()
+        self.render_log()
 
     def rebuild_tabs(self):
         self.tabs.set_tabs(
@@ -899,10 +901,27 @@ class App(tk.Tk):
 
     # ---------- 事件 ----------
 
-    def log(self, text):
+    def log(self, text, session=None):
+        """写入日志：默认归当前服务器，各服务器各留一份。"""
+        session = self.rt if session is None else session
+        session.logs.append(text)
+        if session is self.rt:
+            self._append_log(text)
+
+    def _append_log(self, text):
         self.log_text.configure(state="normal")
         self.log_text.insert("end", text)
         self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def render_log(self):
+        """切换服务器时，把日志框替换成该服务器自己的日志。"""
+        text = "".join(self.rt.logs)
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        if text:
+            self.log_text.insert("end", text)
+            self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
     def post(self, kind, payload=None):
@@ -915,7 +934,10 @@ class App(tk.Tk):
             except queue.Empty:
                 break
             if kind == "log":
-                self.log(payload)
+                if isinstance(payload, tuple):
+                    self.log(payload[1], payload[0])
+                else:
+                    self.log(payload)
             elif kind == "done":
                 self.on_done(*payload)
             elif kind == "test":
@@ -990,9 +1012,10 @@ class App(tk.Tk):
         self.rt.worker.start()
 
     def _auto_remote_port_flow(self, cfg):
+        rt = self.rt
         client = None
         try:
-            self.post("log", "[分配] 连接服务器申请临时端口 …\n")
+            self.post("log", (rt, "[分配] 连接服务器申请临时端口 …\n"))
             client = self.connect(cfg)
             transport = client.get_transport()
             port = transport.request_port_forward("127.0.0.1", 0)
@@ -1143,7 +1166,7 @@ class App(tk.Tk):
         rt.want_tunnel = False
         rt.tunnel_cfg = None
         if rt.tunnel_client is not None:
-            self.post("log", "[隧道] 关闭上一次的隧道连接\n")
+            self.post("log", (rt, "[隧道] 关闭上一次的隧道连接\n"))
             self._close_tunnel(rt)
         if rt.forwarder:
             rt.forwarder.stop()
@@ -1158,7 +1181,7 @@ class App(tk.Tk):
                     cfg["listen_port"],
                     cfg["proxy_host"],
                     cfg["proxy_port"],
-                    lambda t: self.post("log", t),
+                    lambda t: self.post("log", (rt, t)),
                 )
                 rt.forwarder.start()
                 cfg["listen_ip"] = rt.forwarder.listen_ip
@@ -1206,13 +1229,15 @@ class App(tk.Tk):
     def open_tunnel(self, session, client, cfg):
         transport = client.get_transport()
         target = (cfg["proxy_host"], cfg["proxy_port"])
-        log = lambda t: self.post("log", t)  # noqa: E731
+        log = lambda t: self.post("log", (session, t))  # noqa: E731
 
         # 注意：Paramiko 在 SSH 传输线程内同步调用该回调，
         # 回调里不能做任何阻塞操作（否则数据通道整体停摆），必须另起线程。
         def handler(chan, origin, server):
             threading.Thread(
-                target=self._relay, args=(chan, target, origin), daemon=True
+                target=self._relay,
+                args=(chan, target, origin, session),
+                daemon=True,
             ).start()
 
         requested = cfg["remote_port"]
@@ -1228,8 +1253,8 @@ class App(tk.Tk):
             f"-> 本机 {target[0]}:{target[1]}\n"
         )
 
-    def _relay(self, chan, target, origin):
-        log = lambda t: self.post("log", t)  # noqa: E731
+    def _relay(self, chan, target, origin, session):
+        log = lambda t: self.post("log", (session, t))  # noqa: E731
         try:
             upstream = socket.create_connection(target, timeout=10)
         except OSError as exc:
@@ -1301,10 +1326,14 @@ class App(tk.Tk):
         except Exception:
             pass
 
-    def connect(self, cfg):
+    def connect(self, cfg, session=None):
+        session = self.rt if session is None else session
         client = paramiko.SSHClient()
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        self.post("log", f"[SSH] 连接 {cfg['user']}@{cfg['host']}:{cfg['port']} …\n")
+        self.post(
+            "log",
+            (session, f"[SSH] 连接 {cfg['user']}@{cfg['host']}:{cfg['port']} …\n"),
+        )
         client.connect(
             hostname=cfg["host"],
             port=cfg["port"],
@@ -1316,7 +1345,7 @@ class App(tk.Tk):
             look_for_keys=False,
             allow_agent=False,
         )
-        self.post("log", "[SSH] 连接成功\n")
+        self.post("log", (session, "[SSH] 连接成功\n"))
         return client
 
     def apply_remote(self, session, client, cfg):
@@ -1326,7 +1355,10 @@ class App(tk.Tk):
             "&& echo REACHABLE || echo UNREACHABLE"
         )
         rc, out, err = run_remote_bash(client, check, timeout=15)
-        self.post("log", f"[检查] 服务器访问本机映射 {listen}：{out.strip() or err.strip()}\n")
+        self.post(
+            "log",
+            (session, f"[检查] 服务器访问本机映射 {listen}：{out.strip() or err.strip()}\n"),
+        )
         reachable = "UNREACHABLE" not in out and "REACHABLE" in out
         if not reachable:
             if cfg["mode"] == "tunnel":
@@ -1349,29 +1381,29 @@ class App(tk.Tk):
         rc, out, err = run_remote_bash(
             client, remote_script("install", cfg["listen_ip"], cfg["listen_port"], no_proxy)
         )
-        self.post("log", out + err)
+        self.post("log", (session, out + err))
         if rc != 0:
             return False, f"写入 ~/.bashrc 失败（退出码 {rc}）"
 
         session.remote_configured = True
         url = cfg.get("test_url", TEST_URL)
-        self.post("log", f"\n[测试] 通过代理访问 {url} …\n")
+        self.post("log", (session, f"\n[测试] 通过代理访问 {url} …\n"))
         code, err_text = self.curl_test(client, cfg, url)
         if code == "200":
-            self.post("log", f"[测试] {url} 返回 200，代理可用\n")
+            self.post("log", (session, f"[测试] {url} 返回 200，代理可用\n"))
             return True, "配置完成"
         if "certificate" in err_text.lower() or "ssl" in err_text.lower():
-            self.post("log", f"[测试] 证书错误：{err_text.strip()}\n")
+            self.post("log", (session, f"[测试] 证书错误：{err_text.strip()}\n"))
             self.post(
                 "log",
-                "[提示] 服务器缺少企业根证书，请先用 CA 工具（CorpCAInstaller / "
-                "corp-ca-setup.sh）更新证书后重试。\n",
+                (session, "[提示] 服务器缺少企业根证书，请先用 CA 工具（CorpCAInstaller / "
+                 "corp-ca-setup.sh）更新证书后重试。\n"),
             )
             return True, (
                 "代理已配置，但服务器访问外网时证书校验失败。\n"
                 "请先用 CA 证书工具更新服务器根证书，再点「测试网络访问」重试。"
             )
-        self.post("log", f"[测试] 访问失败：{err_text.strip()}\n")
+        self.post("log", (session, f"[测试] 访问失败：{err_text.strip()}\n"))
         return False, "代理已写入，但访问外网失败，请查看日志"
 
     @staticmethod
@@ -1775,7 +1807,7 @@ class App(tk.Tk):
 
     def _restore_flow(self, cfg):
         rt = self.rt
-        self._restore_session(rt, cfg, lambda t: self.post("log", t))
+        self._restore_session(rt, cfg, lambda t: self.post("log", (rt, t)))
         self.post("done", (True, "已停止映射并还原服务器配置"))
 
     def _restore_session(self, session, cfg, log):
@@ -1831,9 +1863,8 @@ class App(tk.Tk):
         self.var_status.set(status)
 
     def clear_log(self):
-        self.log_text.configure(state="normal")
-        self.log_text.delete("1.0", "end")
-        self.log_text.configure(state="disabled")
+        self.rt.logs.clear()
+        self.render_log()
 
     # ---------- 托盘 / 自动重连 ----------
 
@@ -1897,13 +1928,13 @@ class App(tk.Tk):
                     fails[session.name] = 0
                     continue
                 cfg = session.tunnel_cfg
-                self.post("log", f"\n[{session.name}] 隧道连接已断开，正在重连 …\n")
+                self.post("log", (session, "\n[隧道] 连接已断开，正在重连 …\n"))
                 self._close_tunnel(session)
                 try:
-                    self.open_tunnel(session, self.connect(cfg), cfg)
+                    self.open_tunnel(session, self.connect(cfg, session), cfg)
                     fails[session.name] = 0
                     self.post(
-                        "log", f"[{session.name}] 隧道已恢复，服务器代理继续可用\n"
+                        "log", (session, "[隧道] 已恢复，服务器代理继续可用\n")
                     )
                 except Exception as exc:
                     count = fails.get(session.name, 0) + 1
@@ -1911,8 +1942,8 @@ class App(tk.Tk):
                     if count == 1 or count % 15 == 0:
                         self.post(
                             "log",
-                            f"[{session.name}] 第 {count} 次重连失败：{exc}"
-                            "（每 4 秒持续重试）\n",
+                            (session, f"[隧道] 第 {count} 次重连失败：{exc}"
+                             "（每 4 秒持续重试）\n"),
                         )
 
     def on_close(self):
