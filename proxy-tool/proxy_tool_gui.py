@@ -11,7 +11,7 @@
     4. SSH 登录服务器，把 http_proxy/https_proxy 写入 ~/.bashrc；
     5. 在服务器上测试访问外网，证书问题会提示更新 CA。
 
-注意：程序关闭或点「停止并还原」后映射停止，服务器上的代理配置需一并还原。
+注意：程序关闭或点「停止代理」后映射停止，服务器上的代理配置需一并还原。
 """
 import json
 import queue
@@ -357,7 +357,7 @@ def remote_script(action, listen_ip="", listen_port=0, no_proxy=""):
         "if grep -qE '^[[:space:]]*export[[:space:]]+(http_proxy|HTTP_PROXY)=' "
         '"$HOME/.bashrc" 2>/dev/null; then\n'
         "  echo '[远端] 提示：~/.bashrc 里已有 http_proxy 配置，"
-        "本工具写入的配置排在其后，会覆盖该值；停止并还原后恢复原来的配置'\n"
+        "本工具写入的配置排在其后，会覆盖该值；停止代理后恢复原来的配置'\n"
         "fi\n"
     )
     return (
@@ -629,12 +629,22 @@ class App(tk.Tk):
         threading.Thread(target=self._monitor_loop, daemon=True).start()
 
     def build_ui(self):
-        pad = {"padx": 8, "pady": 5}
+        pad = {"padx": 0, "pady": 5}
         self.tabs = TabStrip(
             self, self.switch_session, self.close_session, self.add_session
         )
         self.tabs.pack(fill="x", padx=8, pady=(6, 0))
-        server = ttk.LabelFrame(self, text="服务器")
+
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True, padx=8, pady=(4, 0))
+
+        # 右侧竖排操作按钮，一行一个
+        side = ttk.LabelFrame(body, text="操作")
+        side.pack(side="right", fill="y", padx=(8, 0), pady=5)
+        left = ttk.Frame(body)
+        left.pack(side="left", fill="both", expand=True)
+
+        server = ttk.LabelFrame(left, text="服务器")
         server.pack(fill="x", **pad)
         self.var_host = tk.StringVar()
         self.var_port = tk.StringVar(value="22")
@@ -652,7 +662,7 @@ class App(tk.Tk):
             row=1, column=3, sticky="w"
         )
 
-        mapping = ttk.LabelFrame(self, text="映射方式（服务器如何抵达本机）")
+        mapping = ttk.LabelFrame(left, text="映射方式（服务器访问本机）")
         mapping.pack(fill="x", **pad)
         self.var_listen_ip = tk.StringVar()
         self.var_listen_port = tk.StringVar(value="7000")
@@ -661,14 +671,14 @@ class App(tk.Tk):
 
         ttk.Radiobutton(
             mapping,
-            text="直连映射（服务器能访问本机地址）",
+            text="直连映射（服务器可以访问本机）",
             variable=self.var_mode,
             value="direct",
             command=self.on_mode_change,
         ).grid(row=0, column=0, columnspan=2, sticky="w", padx=6, pady=(4, 0))
         ttk.Radiobutton(
             mapping,
-            text="SSH 反向隧道（推荐，无需本机入站）",
+            text="SSH 反向隧道（服务器无法访问本机）",
             variable=self.var_mode,
             value="tunnel",
             command=self.on_mode_change,
@@ -717,7 +727,7 @@ class App(tk.Tk):
         )
         self.btn_probe.grid(row=4, column=0, columnspan=2, sticky="w", padx=6, pady=(0, 6))
 
-        upstream = ttk.LabelFrame(self, text="上游代理（本机访问外网用）")
+        upstream = ttk.LabelFrame(left, text="上游代理（本机访问外网）")
         upstream.pack(fill="x", **pad)
         self.var_proxy_host = tk.StringVar()
         self.var_proxy_port = tk.StringVar(value="8080")
@@ -734,38 +744,37 @@ class App(tk.Tk):
             row=1, column=1, sticky="w", pady=(0, 6)
         )
 
-        test_url = ttk.Frame(self)
-        test_url.pack(fill="x", padx=8)
+        test_url = ttk.Frame(left)
+        test_url.pack(fill="x", pady=(0, 5))
         ttk.Label(test_url, text="测试地址").pack(side="left")
         self.var_test_url = tk.StringVar(value=TEST_URL)
-        ttk.Entry(test_url, textvariable=self.var_test_url, width=52).pack(
-            side="left", padx=6
+        ttk.Entry(test_url, textvariable=self.var_test_url, width=40).pack(
+            side="left", padx=6, fill="x", expand=True
         )
 
-        actions = ttk.Frame(self)
-        actions.pack(fill="x", padx=8, pady=6)
-        self.btn_start = ttk.Button(actions, text="启动并配置", command=self.start)
-        self.btn_start.pack(side="left")
-        self.btn_test = ttk.Button(actions, text="测试网络访问", command=self.test_only)
-        self.btn_test.pack(side="left", padx=8)
+        self.btn_import = ttk.Button(side, text="导入配置", command=self.import_config)
+        self.btn_export = ttk.Button(side, text="导出配置", command=self.export_config)
+        self.btn_start = ttk.Button(side, text="启动代理", command=self.start)
+        self.btn_test = ttk.Button(side, text="测试网络", command=self.test_only)
         self.btn_stop = ttk.Button(
-            actions, text="停止并还原", command=self.stop_and_restore, state="disabled"
+            side, text="停止代理", command=self.stop_and_restore, state="disabled"
         )
-        self.btn_stop.pack(side="left")
-        ttk.Button(actions, text="导出配置", command=self.export_config).pack(
-            side="right"
-        )
-        ttk.Button(actions, text="导入配置", command=self.import_config).pack(
-            side="right", padx=8
-        )
+        for btn in (
+            self.btn_import,
+            self.btn_export,
+            self.btn_start,
+            self.btn_test,
+            self.btn_stop,
+        ):
+            btn.pack(fill="x", padx=8, pady=4)
 
         self.var_status = tk.StringVar(value="就绪")
-        ttk.Label(self, textvariable=self.var_status, foreground="red").pack(
-            anchor="w", padx=10
+        ttk.Label(left, textvariable=self.var_status, foreground="red").pack(
+            anchor="w", padx=2
         )
 
-        self.log_text = tk.Text(self, height=17, wrap="word", state="disabled")
-        self.log_text.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        self.log_text = tk.Text(left, height=17, wrap="word", state="disabled")
+        self.log_text.pack(fill="both", expand=True, pady=(4, 0))
 
     # ---------- 多服务器标签 ----------
 
@@ -827,7 +836,7 @@ class App(tk.Tk):
             return
         if self.rt.remote_configured or self.rt.forwarder or self.rt.tunnel_client:
             messagebox.showwarning(
-                APP_TITLE, f"{self.rt.name} 正在运行，请先「停止并还原」再导入配置"
+                APP_TITLE, f"{self.rt.name} 正在运行，请先「停止代理」再导入配置"
             )
             return
         path = filedialog.askopenfilename(
@@ -1264,7 +1273,7 @@ class App(tk.Tk):
             if cfg["mode"] == "tunnel":
                 self.open_tunnel(rt, client, cfg)
             ok, msg = self.apply_remote(rt, client, cfg)
-            # 只要远端配置已写入，就保留隧道，便于直接重试「测试网络访问」
+            # 只要远端配置已写入，就保留隧道，便于直接重试「测试网络」
             keep_client = cfg["mode"] == "tunnel" and rt.remote_configured
             if not ok:
                 self.post("done", (False, msg))
@@ -1467,7 +1476,7 @@ class App(tk.Tk):
             )
             return True, (
                 "代理已配置，但服务器访问外网时证书校验失败。\n"
-                "请先用 CA 证书工具更新服务器根证书，再点「测试网络访问」重试。"
+                "请先用 CA 证书工具更新服务器根证书，再点「测试网络」重试。"
             )
         self.post("log", (session, f"[测试] 访问失败：{err_text.strip()}\n"))
         return False, "代理已写入，但访问外网失败，请查看日志"
@@ -1497,11 +1506,11 @@ class App(tk.Tk):
             want = cfg["remote_port"]
             if not self.rt.tunnel_client or (want and self.rt.tunnel_port != want):
                 messagebox.showwarning(
-                    APP_TITLE, "隧道尚未建立（或端口已变更），请先点「启动并配置」"
+                    APP_TITLE, "隧道尚未建立（或端口已变更），请先点「启动代理」"
                 )
                 return
         elif not self.rt.forwarder:
-            messagebox.showwarning(APP_TITLE, "本机映射未启动，请先点「启动并配置」")
+            messagebox.showwarning(APP_TITLE, "本机映射未启动，请先点「启动代理」")
             return
         self.set_running(True, "测试中…")
         self.rt.worker = threading.Thread(
@@ -1818,7 +1827,7 @@ class App(tk.Tk):
         self.log(f"\n[修复] {detail}\n")
         if ok:
             messagebox.showinfo(
-                APP_TITLE, "已开启 AllowTcpForwarding，可以点「启动并配置」。"
+                APP_TITLE, "已开启 AllowTcpForwarding，可以点「启动代理」。"
             )
         else:
             messagebox.showwarning(
@@ -1949,8 +1958,8 @@ class App(tk.Tk):
             draw.polygon([(38, 18), (52, 32), (38, 46)], fill="white")
             menu = pystray.Menu(
                 pystray.MenuItem("显示窗口", lambda *_: self.post("cmd", "show"), default=True),
-                pystray.MenuItem("测试网络访问", lambda *_: self.post("cmd", "test")),
-                pystray.MenuItem("停止并还原（当前服务器）", lambda *_: self.post("cmd", "stop")),
+                pystray.MenuItem("测试网络", lambda *_: self.post("cmd", "test")),
+                pystray.MenuItem("停止代理（当前服务器）", lambda *_: self.post("cmd", "stop")),
                 pystray.MenuItem("退出", lambda *_: self.post("cmd", "exit")),
             )
             self.tray_icon = pystray.Icon("ServerProxyTool", image, APP_TITLE, menu)
