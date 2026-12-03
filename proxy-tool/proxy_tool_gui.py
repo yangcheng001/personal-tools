@@ -333,9 +333,11 @@ def env_block(listen_ip, listen_port, no_proxy):
             'export https_proxy="$http_proxy"',
             'export HTTP_PROXY="$http_proxy"',
             'export HTTPS_PROXY="$http_proxy"',
-            # 保留用户已有的 no_proxy/NO_PROXY，只追加本次需要的条目；
-            # 重复 source 时不会重复追加同样的条目
+            # 保留用户已有的 no_proxy/NO_PROXY，合并后去重（两者常被设置成同样内容）
             '__sp_np="${no_proxy:-}${NO_PROXY:+${no_proxy:+,}$NO_PROXY}"',
+            "__sp_np=$(printf '%s' \"$__sp_np\" | tr ',' '\\n' "
+            "| awk 'NF && !seen[$0]++ { printf \"%s%s\", (n++ ? \",\" : \"\"), $0 }')",
+            # 缺少本机回环地址时再补上
             f'case ",$__sp_np," in *,{defaults},*) ;; '
             f'*) __sp_np="${{__sp_np:+$__sp_np,}}{defaults}" ;; esac',
             'export no_proxy="$__sp_np"',
@@ -1045,10 +1047,6 @@ class App(tk.Tk):
             elif kind == "cmd":
                 if payload == "show":
                     self.restore_window()
-                elif payload == "test":
-                    self.test_only()
-                elif payload == "stop":
-                    self.stop_and_restore()
                 elif payload == "exit":
                     self.exit_app()
         self.after(120, self.poll)
@@ -1976,8 +1974,6 @@ class App(tk.Tk):
             draw.polygon([(38, 18), (52, 32), (38, 46)], fill="white")
             menu = pystray.Menu(
                 pystray.MenuItem("显示窗口", lambda *_: self.post("cmd", "show"), default=True),
-                pystray.MenuItem("测试网络", lambda *_: self.post("cmd", "test")),
-                pystray.MenuItem("停止代理（当前服务器）", lambda *_: self.post("cmd", "stop")),
                 pystray.MenuItem("退出", lambda *_: self.post("cmd", "exit")),
             )
             self.tray_icon = pystray.Icon("ServerProxyTool", image, APP_TITLE, menu)
