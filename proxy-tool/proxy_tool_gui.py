@@ -461,10 +461,10 @@ class App(tk.Tk):
             mapping, textvariable=self.var_listen_port, width=8
         )
         self.entry_listen_port.grid(row=2, column=1, sticky="w")
-        self.lbl_local_hint = ttk.Label(
-            mapping, text="（留空则自动分配）", foreground="#777"
+        self.btn_auto_listen_port = ttk.Button(
+            mapping, text="自动分配", width=9, command=self.auto_listen_port
         )
-        self.lbl_local_hint.grid(row=2, column=2, columnspan=2, sticky="w")
+        self.btn_auto_listen_port.grid(row=2, column=2, padx=6)
 
         self.lbl_remote_ip = ttk.Label(mapping, text="服务器监听地址")
         self.lbl_remote_ip.grid(row=1, column=0, sticky="e", padx=6, pady=4)
@@ -478,12 +478,10 @@ class App(tk.Tk):
             mapping, textvariable=self.var_remote_port, width=8
         )
         self.entry_remote_port.grid(row=2, column=1, sticky="w")
-        self.lbl_remote_hint = ttk.Label(
-            mapping,
-            text="（留空则自动分配）",
-            foreground="#777",
+        self.btn_auto_remote_port = ttk.Button(
+            mapping, text="自动分配", width=9, command=self.auto_remote_port
         )
-        self.lbl_remote_hint.grid(row=2, column=2, columnspan=2, sticky="w")
+        self.btn_auto_remote_port.grid(row=2, column=2, padx=6)
 
         self.btn_probe = ttk.Button(
             mapping, text="检测服务器是否支持", command=self.probe
@@ -563,6 +561,8 @@ class App(tk.Tk):
                 self.on_probe_tunnel(*payload)
             elif kind == "fix":
                 self.on_fix(*payload)
+            elif kind == "auto_port":
+                self.on_auto_port(*payload)
             elif kind == "cmd":
                 if payload == "show":
                     self.restore_window()
@@ -595,6 +595,66 @@ class App(tk.Tk):
         self.var_proxy_port.set(str(found[1]))
         self.log(f"[本地] 检测到系统代理：{found[0]}:{found[1]}\n")
 
+    def auto_listen_port(self):
+        """在本机监听地址上找一个空闲端口填回输入框。"""
+        ip = self.var_listen_ip.get().strip() or "0.0.0.0"
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind((ip, 0))
+            port = sock.getsockname()[1]
+        except OSError as exc:
+            messagebox.showwarning(APP_TITLE, f"自动分配失败：{exc}")
+            return
+        finally:
+            sock.close()
+        self.var_listen_port.set(str(port))
+        self.log(f"[本地] 自动分配本机监听端口：{port}\n")
+
+    def auto_remote_port(self):
+        """让服务器 sshd 分配一个可用端口，成功后取消占用并填回输入框。"""
+        if self.worker and self.worker.is_alive():
+            return
+        cfg, err = self.validate(need_forwarder=False)
+        if err:
+            messagebox.showwarning(APP_TITLE, err)
+            return
+        self.set_running(True, "分配端口…")
+        self.worker = threading.Thread(
+            target=self._auto_remote_port_flow, args=(cfg,), daemon=True
+        )
+        self.worker.start()
+
+    def _auto_remote_port_flow(self, cfg):
+        client = None
+        try:
+            self.post("log", "[分配] 连接服务器申请临时端口 …\n")
+            client = self.connect(cfg)
+            transport = client.get_transport()
+            port = transport.request_port_forward("127.0.0.1", 0)
+            transport.cancel_port_forward("127.0.0.1", port)
+            self.post("auto_port", (port, None))
+        except paramiko.SSHException:
+            self.post(
+                "auto_port",
+                (None, "服务器拒绝分配端口（AllowTcpForwarding 不是 yes）"),
+            )
+        except Exception as exc:
+            self.post("auto_port", (None, f"分配失败：{exc}"))
+        finally:
+            if client:
+                client.close()
+
+    def on_auto_port(self, port, err):
+        self.worker = None
+        if err:
+            self.set_running(False, "分配失败")
+            self.log(f"\n[分配] {err}\n")
+            messagebox.showwarning(APP_TITLE, "自动分配失败，详情见日志。")
+            return
+        self.var_remote_port.set(str(port))
+        self.set_running(False, "就绪")
+        self.log(f"\n[分配] 服务器可用端口：{port}\n")
+
     def on_mode_change(self):
         direct = self.var_mode.get() == "direct"
         local_widgets = (
@@ -603,14 +663,14 @@ class App(tk.Tk):
             self.btn_auto_local,
             self.lbl_listen_port,
             self.entry_listen_port,
-            self.lbl_local_hint,
+            self.btn_auto_listen_port,
         )
         remote_widgets = (
             self.lbl_remote_ip,
             self.entry_remote_ip,
             self.lbl_remote_port,
             self.entry_remote_port,
-            self.lbl_remote_hint,
+            self.btn_auto_remote_port,
         )
         for widget in (local_widgets if direct else remote_widgets):
             widget.grid()
@@ -664,15 +724,12 @@ class App(tk.Tk):
         cfg["test_url"] = test_url
 
         if cfg["mode"] == "tunnel":
-            raw = self.var_remote_port.get().strip()
-            remote_port = 0
-            if raw:
-                try:
-                    remote_port = int(raw)
-                    if not 1 <= remote_port <= 65535:
-                        raise ValueError
-                except ValueError:
-                    return None, "服务器监听端口必须是 1-65535 的整数（留空自动分配）"
+            try:
+                remote_port = int(self.var_remote_port.get().strip())
+                if not 1 <= remote_port <= 65535:
+                    raise ValueError
+            except ValueError:
+                return None, "服务器监听端口必须是 1-65535 的整数（可点「自动分配」）"
             listen_ip, listen_port = "127.0.0.1", remote_port
             cfg["remote_port"] = remote_port
         else:
@@ -682,15 +739,12 @@ class App(tk.Tk):
                 if not listen_ip:
                     return None, "无法识别本机监听地址，请手动填写"
                 self.var_listen_ip.set(listen_ip)
-            raw = self.var_listen_port.get().strip()
-            listen_port = 0
-            if raw:
-                try:
-                    listen_port = int(raw)
-                    if not 1 <= listen_port <= 65535:
-                        raise ValueError
-                except ValueError:
-                    return None, "本机监听端口必须是 1-65535 的整数（留空自动分配）"
+            try:
+                listen_port = int(self.var_listen_port.get().strip())
+                if not 1 <= listen_port <= 65535:
+                    raise ValueError
+            except ValueError:
+                return None, "本机监听端口必须是 1-65535 的整数（可点「自动分配」）"
 
         cfg.update(
             {
@@ -1031,18 +1085,15 @@ class App(tk.Tk):
         self.probe_cfg = cfg
 
         if cfg["mode"] == "tunnel":
-            raw = self.var_remote_port.get().strip()
-            port = 0
-            if raw:
-                try:
-                    port = int(raw)
-                    if not 1 <= port <= 65535:
-                        raise ValueError
-                except ValueError:
-                    messagebox.showwarning(
-                        APP_TITLE, "服务器监听端口必须是 1-65535 的整数（留空自动分配）"
-                    )
-                    return
+            try:
+                port = int(self.var_remote_port.get().strip())
+                if not 1 <= port <= 65535:
+                    raise ValueError
+            except ValueError:
+                messagebox.showwarning(
+                    APP_TITLE, "服务器监听端口必须是 1-65535 的整数（可点「自动分配」）"
+                )
+                return
             cfg["remote_port"] = port
             cfg["probe_ip"] = "127.0.0.1"
             self.set_running(True, "检测中…")
@@ -1058,21 +1109,16 @@ class App(tk.Tk):
                 APP_TITLE, "无法识别本机地址，请先填写本机监听地址"
             )
             return
-        raw = self.var_listen_port.get().strip()
-        port = 0
-        if raw:
-            try:
-                port = int(raw)
-                if not 1 <= port <= 65535:
-                    raise ValueError
-            except ValueError:
-                messagebox.showwarning(
-                    APP_TITLE, "本机监听端口必须是 1-65535 的整数（留空自动分配）"
-                )
-                return
+        try:
+            port = int(self.var_listen_port.get().strip())
+            if not 1 <= port <= 65535:
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning(
+                APP_TITLE, "本机监听端口必须是 1-65535 的整数（可点「自动分配」）"
+            )
+            return
         self.var_listen_ip.set(ip)
-        if raw:
-            self.var_listen_port.set(str(port))
         cfg["probe_ip"] = ip
         cfg["probe_port"] = port
         self.set_running(True, "检测中…")
@@ -1084,20 +1130,17 @@ class App(tk.Tk):
         client = None
         temp = None
         try:
-            self.post("log", f"\n[检测] 临时监听 {ip}:{port or '自动分配'}，测试服务器能否连入 …\n")
+            self.post("log", f"\n[检测] 临时监听 {ip}:{port}，测试服务器能否连入 …\n")
             reuse = (
                 self.forwarder
                 and self.forwarder.listen_ip == ip
-                and port
                 and self.forwarder.listen_port == port
             )
             if reuse:
-                port = self.forwarder.listen_port
+                self.post("log", f"[检测] 复用现有映射 {ip}:{port}\n")
             else:
                 temp = TempListener(ip, port)
                 temp.start()
-                port = temp.port  # 端口留空时为系统分配的端口
-            self.post("log", f"[检测] 实际监听 {ip}:{port}\n")
             client = self.connect(cfg)
             check = (
                 f"timeout 4 bash -c '</dev/tcp/{ip}/{port}' "
@@ -1154,6 +1197,8 @@ class App(tk.Tk):
             self.post("log", f"\n[检测] 检查服务器是否允许在 {target} 建立反向转发 …\n")
             client = self.connect(cfg)
             ok, detail = self._tunnel_capable(client, ip, port)
+            if not ok:
+                detail = self._explain_tunnel_failure(client, ip, port)
             self.post("log", f"[检测] {detail}\n")
             self.post("probe_tunnel", (ok, detail))
         except Exception as exc:
@@ -1161,6 +1206,36 @@ class App(tk.Tk):
         finally:
             if client:
                 client.close()
+
+    def _explain_tunnel_failure(self, client, ip, port):
+        """SSH 协议只返回"成功/失败"，需再探测一次才能区分具体原因。"""
+        transport = client.get_transport()
+        if transport is None or not transport.is_active():
+            return "SSH 连接已断开，无法判断失败原因"
+        # 换一个由服务器临时分配的端口：仍然失败说明是权限问题
+        ok, _ = self._tunnel_capable(client, ip, 0)
+        if not ok:
+            return "服务器不允许反向转发（AllowTcpForwarding 不是 yes）"
+        # 权限没问题，再查该端口是否已被监听
+        if self._port_in_use(client, port):
+            return f"服务器 {ip}:{port} 已被占用，请换端口或点「自动分配」"
+        return (
+            f"服务器拒绝在 {ip}:{port} 建立转发"
+            "（可能受 PermitListen 限制，或端口刚被其他进程占用）"
+        )
+
+    @staticmethod
+    def _port_in_use(client, port):
+        """在服务器上检查指定端口是否已有进程监听。"""
+        cmd = (
+            "(ss -lnt 2>/dev/null || netstat -lnt 2>/dev/null) "
+            f"| awk '{{print $4}}' | grep -Eq '[:.]{port}$' && echo BUSY || echo FREE"
+        )
+        try:
+            _, out, _ = run_remote_bash(client, cmd, timeout=15)
+        except Exception:
+            return False
+        return "BUSY" in out
 
     @staticmethod
     def _tunnel_capable(client, ip="127.0.0.1", port=0):
@@ -1251,19 +1326,16 @@ class App(tk.Tk):
             client = None
             self.post("log", "[修复] 新建 SSH 连接复测反向转发 …\n")
             client = self.connect(cfg)
-            ok, detail = self._tunnel_capable(
-                client, cfg.get("probe_ip", "127.0.0.1"), cfg.get("remote_port", 0)
-            )
+            ip = cfg.get("probe_ip", "127.0.0.1")
+            port = cfg.get("remote_port", 0)
+            ok, detail = self._tunnel_capable(client, ip, port)
             if ok:
                 self.post("fix", (True, detail))
             else:
+                detail = self._explain_tunnel_failure(client, ip, port)
                 self.post(
                     "fix",
-                    (
-                        False,
-                        f"{detail}\n配置已写入并重载，但仍被拒绝，"
-                        "可能受 Match 规则或 PermitListen 限制。",
-                    ),
+                    (False, f"{detail}\n配置已写入并重载，但仍不可用。"),
                 )
         except Exception as exc:
             self.post("fix", (False, f"修复出错：{exc}"))
