@@ -2,30 +2,34 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$MarkdownPath,
 
+    [string]$ConfigPath,
+
+    [string]$Webhook,
+
     [switch]$DryRun
 )
 
 $ErrorActionPreference = 'Stop'
 
-$root = $PSScriptRoot
-if (-not $root) { $root = Split-Path -Parent $MyInvocation.MyCommand.Definition }
-
-$configPath = Join-Path $root 'config.json'
-
-if (-not (Test-Path -LiteralPath $configPath)) {
-    throw "Config not found: $configPath"
+if (-not $ConfigPath) {
+    $ConfigPath = Join-Path $PSScriptRoot '..\..\config.json'
 }
+
 if (-not (Test-Path -LiteralPath $MarkdownPath)) {
     throw "Digest file not found: $MarkdownPath"
 }
 
-$config = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
-$webhook = $config.webhook_url
+if (-not $Webhook) {
+    $Webhook = $env:DAILY_NEWS_WEBHOOK
+}
 
-if (-not $DryRun) {
-    if ([string]::IsNullOrWhiteSpace($webhook) -or $webhook -like '*PASTE_YOUR_WEBHOOK_HERE*') {
-        throw "Please set webhook_url in config.json before pushing"
-    }
+if (-not $Webhook -and (Test-Path -LiteralPath $ConfigPath)) {
+    $config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $Webhook = $config.webhook_url
+}
+
+if (-not $DryRun -and [string]::IsNullOrWhiteSpace($Webhook)) {
+    throw "Webhook not configured. Set DAILY_NEWS_WEBHOOK, pass -Webhook, or fill webhook_url in $ConfigPath"
 }
 
 $lines = (Get-Content -LiteralPath $MarkdownPath -Raw -Encoding UTF8) -split "`r?`n"
@@ -81,7 +85,7 @@ if ($DryRun) {
 }
 
 $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
-$resp = Invoke-RestMethod -Uri $webhook -Method Post -ContentType 'application/json; charset=utf-8' -Body $bytes
+$resp = Invoke-RestMethod -Uri $Webhook -Method Post -ContentType 'application/json; charset=utf-8' -Body $bytes
 
 if ($resp.code -ne 0) {
     throw "Feishu push failed: code=$($resp.code) msg=$($resp.msg)"

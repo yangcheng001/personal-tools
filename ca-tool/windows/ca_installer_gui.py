@@ -74,7 +74,8 @@ class RemoteInstaller(threading.Thread):
         if stdin_data is not None:
             stdin.write(stdin_data)
             stdin.flush()
-            stdin.channel.shutdown_write()
+        # 没有输入时也要给 EOF，避免远端命令或 shell 配置读 stdin 时一直等
+        stdin.channel.shutdown_write()
         out = stdout.read().decode("utf-8", "replace")
         err = stderr.read().decode("utf-8", "replace")
         rc = stdout.channel.recv_exit_status()
@@ -89,9 +90,10 @@ class RemoteInstaller(threading.Thread):
         chan.set_combine_stderr(True)
         chan.exec_command(cmd)
         if stdin_data is not None:
-            # 用于 sudo -S 从 stdin 读取密码，写完立即关闭写端
+            # 用于 sudo -S 从 stdin 读取密码
             chan.sendall(stdin_data.encode("utf-8"))
-            chan.shutdown_write()
+        # 没有输入时也要给 EOF，避免命令读 stdin 时一直等
+        chan.shutdown_write()
         buf = [] if capture else None
         while True:
             if self.cancel.is_set():
@@ -381,6 +383,8 @@ class App(object):
         host = self.var_host.get().strip()
         user = self.var_user.get().strip()
         cert = self.var_cert.get().strip()
+        # 从文档里复制地址时容易带上反引号或引号，这里一并去掉
+        test_url = self.var_test.get().strip().strip("`'\" \t")
         if not host:
             return None, "请填写服务器地址"
         if not user:
@@ -402,7 +406,7 @@ class App(object):
             "user": user,
             "password": self.var_pass.get(),
             "cert": cert,
-            "test_url": self.var_test.get().strip(),
+            "test_url": test_url,
             "java": self.var_java.get(),
             "dry_run": self.var_dry.get(),
             "action": action,

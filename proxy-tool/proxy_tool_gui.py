@@ -1469,6 +1469,11 @@ class App(tk.Tk):
             allow_agent=False,
         )
         self.post("log", (session, "[SSH] 连接成功\n"))
+        # 定期发 SSH 保活包：既能让中间设备（NAT/防火墙）保留会话，
+        # 也能尽快发现已经断掉的连接，避免长连接被静默掐断
+        transport = client.get_transport()
+        if transport:
+            transport.set_keepalive(30)
         return client
 
     def apply_remote(self, session, client, cfg):

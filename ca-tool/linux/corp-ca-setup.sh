@@ -484,36 +484,58 @@ test_url() {
     printf '[DRY]   curl %s\n' "$TEST_URL"
     return 0
   fi
-  local errtmp code rc msg
+  local errtmp code rc msg curl_cmd
   errtmp=$(mktemp)
   info "证书生效检查：$TEST_URL"
-  rc=0
-  code=$(curl -sS -o /dev/null -w '%{http_code}' --cacert "$BUNDLE_FILE" \
-         "$TEST_URL" 2>"$errtmp") || rc=$?
 
-  # 直连不通时，借登录/交互 shell 加载 ~/.bashrc 里的代理配置再试，
-  # 这样「代理已启动」的情况下能真正验证到证书
-  if [[ $rc == 5 || $rc == 6 || $rc == 7 || $rc == 28 ]]; then
-    info "  直连不通，按登录 shell 环境（含代理设置）重试"
+  # 把地址和 bundle 路径直接写进子 shell 的命令：sudo 默认清空环境变量，
+  # `CACERT=... sudo -u ...` 的写法在进入 sudo 后变量就丢了。
+  curl_cmd=$(printf 'curl -sS --connect-timeout 6 --max-time 15 -o /dev/null -w "%%{http_code}" --cacert %q %q' \
+             "$BUNDLE_FILE" "$TEST_URL")
+
+  # 内网服务器一般没有直连外网/DNS，真正能用的是 ~/.bashrc 里配的代理，
+  # 而系统级安装时脚本以 root 运行，拿到的是 root 的空环境。
+  # 所以优先切到目标用户的交互式 shell 检查（-i 才能越过 Debian/Ubuntu
+  # .bashrc 对非交互 shell 的提前 return），连不上再回退到直连 / 登录 shell。
+  check_in_user_shell() {
+    local flag=$1
+    if [[ $EUID -eq 0 && -n ${TARGET_USER:-} && $TARGET_USER != root ]]; then
+      # sudo -n：万一 sudoers 要求密码，直接失败而不是卡在输入密码上
+      if command -v sudo >/dev/null 2>&1; then
+        sudo -n -u "$TARGET_USER" -H bash "$flag" -c "$curl_cmd"
+      elif command -v runuser >/dev/null 2>&1; then
+        # runuser 不重置环境，显式给出 HOME，保证读到该用户的 ~/.bashrc
+        runuser -u "$TARGET_USER" -- env HOME="$(user_home "$TARGET_USER")" \
+          bash "$flag" -c "$curl_cmd"
+      else
+        bash "$flag" -c "$curl_cmd"
+      fi
+    else
+      bash "$flag" -c "$curl_cmd"
+    fi
+  }
+
+  rc=0
+  code=$(check_in_user_shell -ic 2>"$errtmp") || rc=$?
+
+  if [[ $rc == 5 || $rc == 6 || $rc == 7 || $rc == 28 || ( $rc != 0 && -z $code ) ]]; then
+    info "  用户 shell 环境未通过（退出码 $rc），改试直连 / 登录 shell"
     rc=0
-    code=$(CACERT="$BUNDLE_FILE" TURL="$TEST_URL" bash -lc \
-      'curl -sS -o /dev/null -w "%{http_code}" --cacert "$CACERT" "$TURL"' \
-      2>"$errtmp") || rc=$?
-    # 部分发行版（如 Ubuntu）的 .bashrc 对非交互 shell 会提前 return，
-    # 再用交互式 shell 读一遍，确保末尾写入的配置能生效
-    if [[ $rc == 5 || $rc == 6 || $rc == 7 || $rc == 28 ]]; then
-      info "  再按交互式 shell 环境重试"
+    code=$(curl -sS --connect-timeout 6 --max-time 15 -o /dev/null -w '%{http_code}' \
+           --cacert "$BUNDLE_FILE" "$TEST_URL" 2>"$errtmp") || rc=$?
+    if [[ $rc == 5 || $rc == 6 || $rc == 7 || $rc == 28 || ( $rc != 0 && -z $code ) ]]; then
       rc=0
-      code=$(CACERT="$BUNDLE_FILE" TURL="$TEST_URL" bash -ic \
-        'curl -sS -o /dev/null -w "%{http_code}" --cacert "$CACERT" "$TURL"' \
-        2>"$errtmp") || rc=$?
+      code=$(check_in_user_shell -lc 2>"$errtmp") || rc=$?
     fi
   fi
-  msg=$(head -c 300 "$errtmp" | tr '\n' ' ')
+
+  # bash -i 在无终端时会先打两行 job control 警告，取尾部才能看到 curl 的错误
+  msg=$(tail -c 300 "$errtmp" | tr '\n' ' ')
   rm -f "$errtmp"
   case $rc in
     0)
-      info "证书生效检查：通过（HTTP $code）"
+      # .bashrc 可能往 stdout 打 banner，HTTP 码总在最后 3 位
+      info "证书生效检查：通过（HTTP ${code: -3}）"
       ;;
     60|51|58|59|77|83|90|91)
       warn "证书生效检查：失败（TLS 证书不被信任，curl 退出码 $rc）"
