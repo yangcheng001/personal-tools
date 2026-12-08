@@ -1,0 +1,111 @@
+{
+  "date": "2026-12-08",
+  "generated_at": "2026-12-08T21:27:33+08:00",
+  "candidates": [
+    {
+      "title": "GitHub Copilot Fusion 面向所有计划开放，Fusion Max 登顶 Artificial Analysis 编程智能体指数",
+      "primary_source": "https://www.unite.ai/githubs-copilot-fusion-max-leads-coding-agent-index-at-lower-cost/",
+      "flags": {
+        "official_first_party": true,
+        "independent_source_count": 5,
+        "ranking_change": true,
+        "community_hotlist": false,
+        "top_company": true,
+        "rumor_single_source": false
+      },
+      "score": 8,
+      "selected": true,
+      "reason": "GitHub 官方发布 + 5 家独立报道 + 榜单名次变化 + 头部公司"
+    },
+    {
+      "title": "阿里巴巴发布视频生成大模型 HappyWan，单次可直出 45 秒",
+      "primary_source": "https://developer.aliyun.com/article/1795452",
+      "flags": {
+        "official_first_party": true,
+        "independent_source_count": 5,
+        "ranking_change": false,
+        "community_hotlist": false,
+        "top_company": true,
+        "rumor_single_source": false
+      },
+      "score": 6,
+      "selected": true,
+      "reason": "阿里云官方发布 + 5 家独立报道 + 头部公司"
+    },
+    {
+      "title": "Meta 个人 AI 智能体 Muse 登陆欧盟与瑞士",
+      "primary_source": "https://about.fb.com/news/2026/12/meet-muse-your-personal-ai-agent-now-in-the-eu/",
+      "flags": {
+        "official_first_party": true,
+        "independent_source_count": 4,
+        "ranking_change": false,
+        "community_hotlist": false,
+        "top_company": true,
+        "rumor_single_source": false
+      },
+      "score": 6,
+      "selected": true,
+      "reason": "Meta 官方发布 + 4 家独立报道 + 头部公司"
+    },
+    {
+      "title": "OpenAI、英伟达、微软、Notion 联合发起 Interoperable Context 智能体互操作倡议",
+      "primary_source": "https://cssm.etimg.com/news/international/business/nvidia-microsoft-openai-join-hands-to-connect-ai-agents-invite-others-to-join-consortium/articleshow/136545108.cms",
+      "flags": {
+        "official_first_party": true,
+        "independent_source_count": 4,
+        "ranking_change": false,
+        "community_hotlist": false,
+        "top_company": true,
+        "rumor_single_source": false
+      },
+      "score": 6,
+      "selected": true,
+      "reason": "企业联合公开信 + 4 家独立报道 + 头部公司"
+    },
+    {
+      "title": "Anthropic 与 Intuit 将 QuickBooks 财务平台接入 Claude",
+      "primary_source": "https://claude.com/resources/articles/intuit-quickbooks-in-claude",
+      "flags": {
+        "official_first_party": true,
+        "independent_source_count": 1,
+        "ranking_change": false,
+        "community_hotlist": false,
+        "top_company": true,
+        "rumor_single_source": false
+      },
+      "score": 4,
+      "selected": true,
+      "reason": "Anthropic/Intuit 官方发布 + 1 家独立报道 + 头部公司"
+    },
+    {
+      "title": "开源本地推理工具 Strata 更新 v0.2.24，支持 Qwen4-35B-A3B",
+      "primary_source": "https://pc.watch.impress.co.jp/docs/news/2162685.html",
+      "flags": {
+        "official_first_party": true,
+        "independent_source_count": 2,
+        "ranking_change": false,
+        "community_hotlist": false,
+        "top_company": false,
+        "rumor_single_source": false
+      },
+      "score": 4,
+      "selected": true,
+      "reason": "项目发布页 + 2 家独立报道"
+    },
+    {
+      "title": "Eclipse 基金会推出厂商中立的 AI Registry（Beta）",
+      "primary_source": "https://newsroom.eclipse.org/news/announcements/eclipse-foundation-launches-vendor-neutral-ai-registry-bring-transparency-and",
+      "flags": {
+        "official_first_party": true,
+        "independent_source_count": 0,
+        "ranking_change": false,
+        "community_hotlist": false,
+        "top_company": false,
+        "rumor_single_source": false
+      },
+      "score": 3,
+      "selected": true,
+      "reason": "官方一手发布，无独立媒体跟进"
+    }
+  ]
+}
